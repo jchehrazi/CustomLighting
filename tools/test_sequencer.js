@@ -19,7 +19,7 @@ const EventEmitter = require('events');
 
 const ROOT = path.join(__dirname, '..');
 const { Diag } = require(path.join(ROOT, 'kit', 'runtime', 'diag.js'));
-const { Sequencer, F, ORDER, MAX_ON_TICKS, MAX_MS } = require(path.join(ROOT, 'apps', 'exterior_lights', 'sequencer.js'));
+const { Sequencer, F, ORDER, MAX_ON_TICKS, MAX_MS, IND_PULSE_MS } = require(path.join(ROOT, 'apps', 'exterior_lights', 'sequencer.js'));
 const Gate = require(path.join(ROOT, 'apps', 'exterior_lights', 'gate.js'));
 const { LeverControl } = require(path.join(ROOT, 'apps', 'exterior_lights', 'levercontrol.js'));
 
@@ -170,10 +170,10 @@ function beatsOf(car, names) {
             const firstTimes = car.sent.filter((r) => r.sid === 0x2E).slice(0, names.length).map((r) => r.t);
             ok(spreadOf(firstTimes) === 0, tag + ': the first volley\'s ' + names.length + ' requests all sent at the same moment');
             // from the second beat (the first one learns the transport): the lamps in a beat dark together, lit
-            // together for the flash, the turn signals with them in the beats they are in
+            // together for the flash. The turn signals are only ever a short pulse (checked below), so not these
             let worstEnd = 0, worstOverlap = 1e9, worstOn = 0;
             for (let k = 1; k < beats; k++) {
-                const b = Object.keys(all[k].members).map((n) => all[k].members[n]);
+                const b = Object.keys(all[k].members).filter((n) => IND_NAMES.indexOf(n) < 0).map((n) => all[k].members[n]);
                 worstEnd = Math.max(worstEnd, spreadOf(b.map((x) => x.off)));
                 worstOn = Math.max(worstOn, spreadOf(b.map((x) => x.on)));
                 worstOverlap = Math.min(worstOverlap, Math.min.apply(null, b.map((x) => x.off)) - Math.max.apply(null, b.map((x) => x.on)));
@@ -185,6 +185,12 @@ function beatsOf(car, names) {
                 + ', lead ' + Math.round(s.lead(names.length)) + ' ms');
             const ticks = car.sent.filter((r) => r.sid === 0x2E).map((r) => r.data[4] * 256 + r.data[5]);
             ok(ticks.every((x) => x <= MAX_ON_TICKS), tag + ': no request lights a lamp longer than ' + MAX_ON_TICKS * 10 + ' ms');
+            if (names.indexOf('indL') >= 0) {
+                const ind = car.sent.filter((r) => r.sid === 0x2E && (r.data[3] === F.indL || r.data[3] === F.indR)).map((r) => r.data[4] * 256 + r.data[5]);
+                const lit = IND_NAMES.reduce((a, n) => a.concat(car.lamps[n].map((iv) => iv.off - iv.on)), []);
+                ok(ind.length && ind.every((x) => x <= IND_PULSE_MS / 10) && Math.max.apply(null, lit) <= IND_PULSE_MS,
+                    tag + ': every turn-signal command a pulse of at most ' + IND_PULSE_MS + ' ms (longest lit ' + Math.max.apply(null, lit) + ' ms, lead ' + Math.round(s.lead(names.length)) + ' ms)');
+            }
             const end = clock.now();
             ok(names.every((n) => car.lamps[n].every((iv) => iv.off <= end)), tag + ': every lamp dark when it has stopped');
             const last = car.sent[car.sent.length - 1];
@@ -201,7 +207,7 @@ function beatsOf(car, names) {
         await clock.run(s.start({ lights: names, pattern: 'together', rate: 'fast', flashMs: 100, indEveryMs: 1000 }), 60000);
         const all = beatsOf(car, names), sizes = all.map((b) => Object.keys(b.members).length);
         let worst = 0;
-        for (let k = 1; k < all.length; k++) worst = Math.max(worst, spreadOf(Object.keys(all[k].members).map((n) => all[k].members[n].off)));
+        for (let k = 1; k < all.length; k++) worst = Math.max(worst, spreadOf(Object.keys(all[k].members).filter((n) => IND_NAMES.indexOf(n) < 0).map((n) => all[k].members[n].off)));
         ok(sizes.indexOf(2) > 0 && sizes.indexOf(4) === 0, 'queued, turn signals at 1 s: volleys of 4 and of 2 lights alternate (' + sizes.join(' ') + ')');
         ok(worst <= 20, 'queued, alternating sizes: every beat after the first dark together (worst ' + worst + ' ms)');
     }
@@ -266,16 +272,22 @@ function beatsOf(car, names) {
         }
     }
 
-    // ---- hold on: every lamp lit without a gap until it stops ----
+    // ---- hold on: every lamp but the turn signals lit without a gap until it stops; the turn signals blink ----
     for (const mode of ['parallel', 'busy']) {
-        const names = ['high', 'brake', 'reverse', 'indL', 'indR'];
+        const steady = ['high', 'brake', 'reverse'];
         const { s, car, clock } = await make(mode, { untilMs: 8000 });
         await clock.run(s.find());
-        await clock.run(s.start({ lights: names, pattern: 'hold' }), 60000);
-        ok(names.every((n) => car.lamps[n].length === 1), mode + ', hold: every lamp lit once and kept lit (no gap) until stopped');
-        const lastOn = Math.max.apply(null, names.map((n) => car.lamps[n][0].on));
-        const firstOff = Math.min.apply(null, names.map((n) => car.lamps[n][0].off));
+        await clock.run(s.start({ lights: steady.concat(IND_NAMES), pattern: 'hold' }), 60000);
+        ok(steady.every((n) => car.lamps[n].length === 1), mode + ', hold: every lamp but the turn signals lit once and kept lit (no gap) until stopped');
+        const lastOn = Math.max.apply(null, steady.map((n) => car.lamps[n][0].on));
+        const firstOff = Math.min.apply(null, steady.map((n) => car.lamps[n][0].off));
         ok(firstOff - lastOn > 5000, mode + ', hold: all lit together for ' + (firstOff - lastOn) + ' ms');
+        // the turn signals: never held, a pulse at a time at their pace, left and right together
+        const L = car.lamps.indL, R = car.lamps.indR;
+        const gapsL = L.slice(1).map((iv, i) => iv.on - L[i].on);
+        ok(L.length >= 5 && L.every((iv) => iv.off - iv.on <= IND_PULSE_MS) && Math.min.apply(null, gapsL) >= 690,
+            mode + ', hold: the turn signals blink, never held: ' + L.length + ' pulses of at most ' + IND_PULSE_MS + ' ms, at least ' + Math.min.apply(null, gapsL) + ' ms apart');
+        ok(L.length === R.length && L.every((iv, i) => Math.abs(iv.on - R[i].on) <= 210), mode + ', hold: left and right pulse together');
     }
 
     // ---- in turn: the original, one at a time; a light the car does not have is left out ----
@@ -337,7 +349,13 @@ function beatsOf(car, names) {
         await clock.run(s.start({ lights: names, pattern }), 400000);
         ok(/test over/.test(s.note) && clock.now() >= h.until, pattern + ', no headlight lights: ran past 30 s until the checks stopped it ('
             + Math.round(clock.now() / 1000) + ' s, "' + s.note + '")');
-        if (pattern === 'hold') ok(names.every((n) => car.lamps[n].length === 1), 'hold, no headlight lights: every lamp lit without a gap for 3 min 20 s');
+        if (pattern === 'hold') {
+            ok(names.filter((n) => IND_NAMES.indexOf(n) < 0).every((n) => car.lamps[n].length === 1),
+                'hold, no headlight lights: every lamp but the turn signals lit without a gap for 3 min 20 s');
+            const P = car.lamps.indL, longest = Math.max.apply(null, P.slice(1).map((iv, i) => iv.on - P[i].on));
+            ok(P.length > 50 && P.every((iv) => iv.off - iv.on <= IND_PULSE_MS) && longest <= 3000,
+                'hold, no headlight lights: the turn signals blinked in short pulses the whole time (' + P.length + ' pulses, never more than ' + longest + ' ms apart)');
+        }
         ok(!s.resting(), pattern + ', no headlight lights: no rest afterwards');
         car.sent.length = 0;
         h.until = clock.now() + 3000;

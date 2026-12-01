@@ -19,12 +19,14 @@
  * time limit and no rest. Stop, three lever pulls, a check failing, or the car locked and left stops it and hands
  * every lamp back to the car.
  */
+const fs = require('fs');
+const path = require('path');
 const mgu = require('./kit/mgu');
 const G = require('./kit/gauges');
 const { Diag } = require('./kit/diag');
 const Car = require('./kit/car');
 const Parked = require('./kit/parked');
-const { Sequencer, ORDER, NAMES, FLASH_MS, IND_EVERY_MS, IND_EVERY_DEFAULT } = require('./sequencer');
+const { Sequencer, ORDER, NAMES, FLASH_MS, IND, IND_EVERY_MS, IND_EVERY_DEFAULT } = require('./sequencer');
 const Gate = require('./gate');
 const { LeverControl } = require('./levercontrol');
 
@@ -79,6 +81,37 @@ mgu.run({
             whileDriving: settings.get('whileDriving') === true, maxKmh: +settings.get('maxSpeed') || 0,
         });
         const seq = new Sequencer({ diag, log, allowed: () => Gate.why(checks()) });
+
+        // A trace of the turn signals, to see what the body controller makes of a command: each turn-signal command
+        // sent, beside the car's own reports (Light.Indicators: on / off and its blink rate, NORMAL or DEFEKT
+        // (hyperflash); Light.StatusFunctionsIndicators: which function drives them). Kept only while a run is on
+        // and 3 s after (never the driver's own use of them), the last TRACE_MAX events, in data/indicator_trace.json.
+        const TRACE_MAX = 600;
+        const trace = [], traceFile = ctx.dataDir ? path.join(ctx.dataDir, 'indicator_trace.json') : null;
+        let lastCmd = 0, traceDirty = false;
+        const tracing = () => !!seq.running || Date.now() - lastCmd < 3000;
+        const note = (e) => {
+            if (!tracing()) return;
+            trace.push(e);
+            if (trace.length > TRACE_MAX) trace.splice(0, trace.length - TRACE_MAX);
+            traceDirty = true;
+        };
+        seq.onSend = (name, ticks, at, verdict) => {
+            lastCmd = Date.now();
+            if (IND.indexOf(name) >= 0) note({ t: at, ev: 'cmd', fn: name, ms: ticks * 10, verdict });
+        };
+        signals.watch('de.bmw.body.Light', '1', {
+            Indicators: (v) => note({ t: Date.now(), ev: 'car', dir: v && v.statusIndicateDirection, rate: v && v.frequencyIndicateDirection,
+                type: v && v.statusIndicateDirectionType }),
+            StatusFunctionsIndicators: (v) => note({ t: Date.now(), ev: 'fn', active: v && v.activeFunctionIndicateDirection,
+                control: v && v.controlIndicateDirection }),
+        }, log).catch((e) => log.warn('turn-signal trace: ' + (e && e.message || e)));
+        setInterval(() => {
+            if (!traceDirty || !traceFile) return;
+            traceDirty = false;
+            try { fs.writeFileSync(traceFile, JSON.stringify(trace)); } catch (e) { log.warn('turn-signal trace: ' + e); }
+        }, 5000);
+
         let finding = null;
         const find = () => {
             if (finding || seq.kind || settings.get('offroad') !== true) return;

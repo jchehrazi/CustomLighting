@@ -2,7 +2,7 @@
   "id": "exterior_lights",
   "title": "Exterior lights",
   "description": "The light-show sequencer for the outside lights only, with every selected light triggered at the same time: flashed together, held on together, or in turn. Offroad and private property only.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "vendor": "custom",
   "loggingId": "EXLT",
   "iconGlyph": "EX",
@@ -21,6 +21,11 @@
     "de.bmw.infotainment.vehicle.Vehicle2": {
       "statusCarSpeed2": "rs",
       "statusLightStatus": "rs"
+    },
+    "de.bmw.body.Light": {
+      "_optional": "the turn signals as the car reports them, kept in a trace while a run is on (diagnosis only)",
+      "Indicators": "s",
+      "StatusFunctionsIndicators": "s"
     },
     "de.bmw.infrastructure.VehicleCondition": {
       "_optional": "the car locked and left: stops the lights (without it, only the other checks apply)",

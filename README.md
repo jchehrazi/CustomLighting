@@ -15,10 +15,15 @@ and drops the interior and ambient lighting. Every light you select is triggered
   leaves it out.
 - **While driving.** As with ambient_config's strobe, it may run while driving, for offroad use. It needs "Allow
   while driving" switched on, and stays under the speed limit set beside it: 15, 30 (default) or 50 mph, or no limit.
-- **Turn signals keep their own pace.** The indicators are never commanded more often than once every 0.7 s
-  (settings: 0.5, 0.7 or 1 s), in every pattern and at every speed, so they blink like turn signals instead of
-  strobing. The other lights keep their faster beat. A beat the indicators aren't due for goes without them, and
-  left and right always go in the same volley.
+- **Turn signals: one short blink at a time, at their own pace.** While its light function is on, the body
+  controller blinks a turn signal by itself, fast, for as long as it stays on. Held on, or given a long flash, it
+  rapid-fires (seen on this car). So a turn signal is only ever sent as a single pulse of at most 150 ms, the
+  length the original light show used, and never more often than once every 0.7 s (settings: 0.5, 0.7 or 1 s).
+  This applies in every pattern. In All together, a beat the turn signals aren't due for goes without them; when
+  they're in, they go last, so their pulse ends with the beat. In Hold on, every other light stays on while the
+  turn signals blink at their pace. Left and right always go together. While a run is on, the app keeps a trace
+  of the car's own turn-signal reports (including its normal or "defect" blink rate) beside each command, in
+  `data/indicator_trace.json`, to check this on the car.
 - **Flasher lever.** Optionally (the Lever setting), three quick pulls start the sequence as the page is set. Three
   more stop it, however it was started (screen or lever) and however long it has run. That includes a sequence
   without headlight lights, which has no time limit. A single flash, or pulls too slow, don't count.
