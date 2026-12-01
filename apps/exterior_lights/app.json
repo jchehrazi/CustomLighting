@@ -2,7 +2,7 @@
   "id": "exterior_lights",
   "title": "Exterior lights",
   "description": "The light-show sequencer for the outside lights only, with every selected light triggered at the same time: flashed together, held on together, or in turn. Offroad and private property only.",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "vendor": "custom",
   "loggingId": "EXLT",
   "iconGlyph": "EX",
@@ -67,6 +67,18 @@
         ["0", "No limit"]
       ],
       "when": { "offroad": true, "whileDriving": true }
+    },
+    {
+      "key": "indEvery",
+      "label": "Turn signals: at most one flash every",
+      "type": "choice",
+      "default": "700",
+      "options": [
+        ["500", "0.5 s"],
+        ["700", "0.7 s (about the car's own pace)"],
+        ["1000", "1 s"]
+      ],
+      "when": { "offroad": true }
     },
     {
       "key": "lever",

@@ -124,9 +124,26 @@ async function make(mode, o) {
     return { s, car, clock, diag };
 }
 
-/** The k-th interval of every lamp in names: one beat. */
-const beat = (car, names, k) => names.map((n) => (car.lamps[n] || [])[k]).filter(Boolean);
 const spreadOf = (xs) => Math.max.apply(null, xs) - Math.min.apply(null, xs);
+const IND_NAMES = ['indL', 'indR'];
+/**
+ * The beats of a run, grouped by time: each flash of an anchor lamp (one that is in every beat: not a turn signal)
+ * with, for each other lamp, its flash overlapping it, if any. The turn signals keep their own pace, so they are in
+ * some beats only. [{ anchor, members: { name: interval } }]
+ */
+function beatsOf(car, names) {
+    const anchor = names.find((n) => IND_NAMES.indexOf(n) < 0);
+    return (car.lamps[anchor] || []).map((A) => {
+        const members = {};
+        // of a lamp's flashes overlapping the anchor's, the one ending nearest it (a beat's lamps are meant to end
+        // together; a long first, learning beat can still overlap the next one)
+        names.forEach((n) => {
+            const over = (car.lamps[n] || []).filter((x) => x.on < A.off && x.off > A.on);
+            if (over.length) members[n] = over.sort((a, b) => Math.abs(a.off - A.off) - Math.abs(b.off - A.off))[0];
+        });
+        return { anchor: A, members };
+    });
+}
 
 (async () => {
     // ---- found with a read only ----
@@ -145,16 +162,18 @@ const spreadOf = (xs) => Math.max.apply(null, xs) - Math.min.apply(null, xs);
             car.sent.length = 0;
             await clock.run(s.start({ lights: names, pattern: 'together', flashMs, rate: 'normal' }), 60000);
             const tag = mode + ', ' + names.length + ' lights';
-            const beats = Math.min.apply(null, names.map((n) => (car.lamps[n] || []).length));
+            const all = beatsOf(car, names), beats = all.length;
             ok(beats >= 3, tag + ': at least 3 beats ran (' + beats + ')');
+            const others = names.filter((n) => IND_NAMES.indexOf(n) < 0);
+            ok(all.every((b) => others.every((n) => b.members[n])), tag + ': every light but the turn signals in every beat');
             // the first volley: every request sent at the same moment (not one after another's reply)
             const firstTimes = car.sent.filter((r) => r.sid === 0x2E).slice(0, names.length).map((r) => r.t);
             ok(spreadOf(firstTimes) === 0, tag + ': the first volley\'s ' + names.length + ' requests all sent at the same moment');
-            // from the second beat (the first one learns the transport): dark together, lit together for the flash
+            // from the second beat (the first one learns the transport): the lamps in a beat dark together, lit
+            // together for the flash, the turn signals with them in the beats they are in
             let worstEnd = 0, worstOverlap = 1e9, worstOn = 0;
             for (let k = 1; k < beats; k++) {
-                const b = beat(car, names, k);
-                if (b.length !== names.length) continue;
+                const b = Object.keys(all[k].members).map((n) => all[k].members[n]);
                 worstEnd = Math.max(worstEnd, spreadOf(b.map((x) => x.off)));
                 worstOn = Math.max(worstOn, spreadOf(b.map((x) => x.on)));
                 worstOverlap = Math.min(worstOverlap, Math.min.apply(null, b.map((x) => x.off)) - Math.max.apply(null, b.map((x) => x.on)));
@@ -174,6 +193,35 @@ const spreadOf = (xs) => Math.max.apply(null, xs) - Math.min.apply(null, xs);
         }
     }
 
+    // ---- a volley that changes size (the turn signals sitting a beat out), on a queued transport ----
+    {
+        const names = ['brake', 'reverse', 'indL', 'indR'];
+        const { s, car, clock } = await make('queue', { untilMs: 12000 });
+        await clock.run(s.find());
+        await clock.run(s.start({ lights: names, pattern: 'together', rate: 'fast', flashMs: 100, indEveryMs: 1000 }), 60000);
+        const all = beatsOf(car, names), sizes = all.map((b) => Object.keys(b.members).length);
+        let worst = 0;
+        for (let k = 1; k < all.length; k++) worst = Math.max(worst, spreadOf(Object.keys(all[k].members).map((n) => all[k].members[n].off)));
+        ok(sizes.indexOf(2) > 0 && sizes.indexOf(4) === 0, 'queued, turn signals at 1 s: volleys of 4 and of 2 lights alternate (' + sizes.join(' ') + ')');
+        ok(worst <= 20, 'queued, alternating sizes: every beat after the first dark together (worst ' + worst + ' ms)');
+    }
+    // ---- a size never seen (another selection): lined up from its very first beat, with what another size taught ----
+    {
+        const { s, car, clock } = await make('queue', { allowed: () => null });
+        let until = 0;
+        s.allowed = () => (clock.now() > until ? 'test over' : null);
+        await clock.run(s.find());
+        until = clock.now() + 8000;
+        await clock.run(s.start({ lights: ORDER.slice(), pattern: 'together' }), 120000);     // 12 lights: learns the transport
+        const second = ['parkL', 'parkR', 'brake', 'reverse', 'ess', 'rearFog'];
+        for (const n of second) car.lamps[n] = [];
+        until = clock.now() + 1500;                                                           // one beat of 6 lights
+        await clock.run(s.start({ lights: second, pattern: 'together' }), clock.now() + 60000);
+        const first = second.map((n) => car.lamps[n][0]).filter(Boolean);
+        ok(first.length === 6 && spreadOf(first.map((x) => x.off)) <= 20,
+            'queued, a new selection of 6 after 12: its first beat already dark together (' + spreadOf(first.map((x) => x.off)) + ' ms)');
+    }
+
     // ---- both indicators: the user's case ----
     {
         const { s, car, clock } = await make('parallel', { untilMs: 3000 });
@@ -182,6 +230,40 @@ const spreadOf = (xs) => Math.max.apply(null, xs) - Math.min.apply(null, xs);
         const L = car.lamps.indL, R = car.lamps.indR;
         ok(L.length === R.length && L.every((iv, k) => Math.abs(iv.on - R[k].on) <= 10 && Math.abs(iv.off - R[k].off) <= 10),
             'both indicators flash together on every beat (' + L.length + ' beats)');
+    }
+
+    // ---- the turn signals' own pace: a delay between their commands, theirs only ----
+    {
+        const cmds = (car, fn) => car.sent.filter((r) => r.sid === 0x2E && r.data[3] === fn && r.data[4] * 256 + r.data[5] > 0).map((r) => r.t);
+        const gaps = (ts) => ts.slice(1).map((t, i) => t - ts[i]);
+        const least = (xs) => Math.min.apply(null, xs);
+        for (const [pattern, rate, flashMs, every] of [['together', 'fast', 100, undefined], ['together', 'fast', 100, 500],
+            ['together', 'normal', 150, 1000], ['turn', 'fast', 100, 500], ['turn', 'fast', 100, undefined]]) {
+            const want = every || 700;
+            const { s, car, clock } = await make('parallel', { untilMs: 15000 });
+            await clock.run(s.find());
+            await clock.run(s.start({ lights: ['brake', 'reverse', 'indL', 'indR'], pattern, rate, flashMs, indEveryMs: every }), 60000);
+            const L = cmds(car, F.indL), R = cmds(car, F.indR), B = cmds(car, F.brake);
+            const tag = 'turn signals, ' + pattern + ' ' + rate + ', every ' + want + ' ms' + (every ? '' : ' (default)');
+            ok(L.length >= 3 && least(gaps(L)) >= want - 5 && least(gaps(R)) >= want - 5,
+                tag + ': never commanded closer together than that (closest ' + least(gaps(L)) + ' ms, ' + L.length + ' flashes)');
+            if (pattern === 'turn') ok(least(L.map((t) => R.filter((r) => r > t).concat([Infinity])[0] - t)) >= want - 5, tag + ': right waits for the left one\'s pace');
+            if (pattern === 'together') {
+                ok(B.length > L.length * 1.5, tag + ': the other lights keep their own faster beat (brake ' + B.length + ', turn signals ' + L.length + ')');
+                ok(L.length === R.length && L.every((t, i) => Math.abs(t - R[i]) <= 5), tag + ': left and right always in the same volley');
+            }
+            info(tag + ': turn signals ' + L.length + ' flashes, brake ' + B.length + ', closest turn-signal gap ' + least(gaps(L)) + ' ms');
+        }
+        // only the turn signals selected: they blink at their pace and carry on
+        {
+            const { s, car, clock } = await make('parallel', { untilMs: 10000 });
+            await clock.run(s.find());
+            await clock.run(s.start({ lights: ['indL', 'indR'], pattern: 'together', rate: 'fast', flashMs: 250 }), 60000);
+            const g = gaps(cmds(car, F.indL));
+            ok(g.length >= 10 && least(g) >= 695 && Math.max.apply(null, g) <= 800,
+                'turn signals alone: a flash every ~700 ms (' + (g.length + 1) + ' flashes, gaps ' + least(g) + '-' + Math.max.apply(null, g) + ' ms)');
+            ok(car.lamps.indL.every((iv, i) => Math.abs(iv.on - car.lamps.indR[i].on) <= 10), 'turn signals alone: left and right together');
+        }
     }
 
     // ---- hold on: every lamp lit without a gap until it stops ----

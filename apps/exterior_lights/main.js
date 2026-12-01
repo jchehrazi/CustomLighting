@@ -24,7 +24,7 @@ const G = require('./kit/gauges');
 const { Diag } = require('./kit/diag');
 const Car = require('./kit/car');
 const Parked = require('./kit/parked');
-const { Sequencer, ORDER, NAMES, FLASH_MS } = require('./sequencer');
+const { Sequencer, ORDER, NAMES, FLASH_MS, IND_EVERY_MS, IND_EVERY_DEFAULT } = require('./sequencer');
 const Gate = require('./gate');
 const { LeverControl } = require('./levercontrol');
 
@@ -48,6 +48,8 @@ function options(settings) {
         pattern: pick(settings, 'pattern', PATTERNS.map((p) => p[0]), 'together'),
         flashMs: +pick(settings, 'flashMs', FLASH_MS.map(String), '150'),
         rate: pick(settings, 'rate', RATES.map((r) => r[0]), 'normal'),
+        // the turn signals' own pace: at most one command this often (sequencer.js IND_EVERY_MS)
+        indEveryMs: +pick(settings, 'indEvery', IND_EVERY_MS.map(String), String(IND_EVERY_DEFAULT)),
     };
 }
 
@@ -119,7 +121,7 @@ mgu.run({
         function drawLights(cv, t) {
             G.panel(cv, t, 24, 44, 736, 468, 'Lights');
             const sel = selection(settings), busy = !!seq.running;
-            cv.text('Tap to choose which lights take part. Changes apply to the next start.', 44, 106, 18, t.dim);
+            cv.text('Tap to choose which lights take part. Turn signals keep their own pace (settings).', 44, 106, 18, t.dim);
             ORDER.forEach((k, i) => {
                 const x = 44 + (i % 3) * 232, y = 122 + Math.floor(i / 3) * 60;
                 const label = NAMES[k] + (seq.unsupported[k] ? ' (n/a)' : '');

@@ -15,6 +15,10 @@ and drops the interior and ambient lighting. Every light you select is triggered
   leaves it out.
 - **While driving.** As with ambient_config's strobe, it may run while driving, for offroad use. It needs "Allow
   while driving" switched on, and stays under the speed limit set beside it: 15, 30 (default) or 50 mph, or no limit.
+- **Turn signals keep their own pace.** The indicators are never commanded more often than once every 0.7 s
+  (settings: 0.5, 0.7 or 1 s), in every pattern and at every speed, so they blink like turn signals instead of
+  strobing. The other lights keep their faster beat. A beat the indicators aren't due for goes without them, and
+  left and right always go in the same volley.
 - **Flasher lever.** Optionally (the Lever setting), three quick pulls start the sequence as the page is set. Three
   more stop it, however it was started (screen or lever) and however long it has run. That includes a sequence
   without headlight lights, which has no time limit. A single flash, or pulls too slow, don't count.
@@ -110,8 +114,10 @@ without a gap. It also covers In turn leaving out a light the car refuses, the s
 offroad checks. It checks that the 30 s limit and rest apply only with a headlight light. Without one, a run goes
 past 3 minutes until stopped, restarts at once, and uses none of the headlights' budget. The flasher lever, read
 every 100 ms as on the car, starts a run and stops it, after 45 s and in every pattern, including a run started on
-the screen. A single pull or slow pulls don't stop it. It passes on Node 24 and on Node 8.16.2, the head unit's
-version.
+the screen. A single pull or slow pulls don't stop it. The turn signals are never commanded closer together than
+their pace (0.5, 0.7 or 1 s) in All together or In turn, while the other lights keep their beat. When the volley
+size changes, the timing learned for one size lines up the other from its first beat. It passes on Node 24 and on
+Node 8.16.2, the head unit's version.
 
 To build the package locally, put the SDK in `oap-sdk/` (from the dev pack; never commit it) and run:
 

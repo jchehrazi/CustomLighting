@@ -59,7 +59,11 @@
  *   - however it ends, every function used is switched off (time 0) and the session goes back to default (10 01).
  *
  *   const s = new Sequencer({ diag, log, allowed, now, sleep });   await s.find();   s.kind -> 'fn' | null
- *   s.start({ lights: ['high', 'brake', ...], pattern: 'together' | 'hold' | 'turn', flashMs, rate })   s.stop()
+ * The turn signals have a pace of their own: they are never commanded more often than once every indEveryMs (500,
+ * 700 or 1000 ms), in any pattern, so they blink like turn signals rather than strobe. A beat they are not due for
+ * goes without them.
+ *
+ *   s.start({ lights: ['high', 'brake', ...], pattern: 'together' | 'hold' | 'turn', flashMs, rate, indEveryMs })   s.stop()
  *   s.running -> 'together' | 'hold' | 'turn' | null    s.note / s.noteType    s.lastVolley    s.on('change', fn)
  */
 const EventEmitter = require('events');
@@ -77,6 +81,12 @@ const NAMES = { high: 'High beam', cornL: 'Cornering L', cornR: 'Cornering R', f
 // the lights in the headlight units: the only ones held to a time limit, a rest and a budget (their LED modules'
 // heat and the assembly's moving parts). Every other light runs for as long as it is asked to
 const HEADLIGHT = ['high', 'cornL', 'cornR'];
+// the turn signals: never commanded more often than once every IND_EVERY_MS (a choice in the settings), whatever
+// the pattern and speed, so they blink at a turn signal's pace instead of strobing. The other lights keep theirs.
+// Both sides always go in the same volley, so they stay in step with each other.
+const IND = ['indL', 'indR'];
+const IND_EVERY_MS = [500, 700, 1000];
+const IND_EVERY_DEFAULT = 700;   // about the car's own turn-signal pace (~85 a minute)
 
 const MAX_ON_TICKS = 400;        // 4 s: the most any one request lights a lamp
 const MIN_TICKS = 3;             // 30 ms
@@ -120,7 +130,11 @@ class Sequencer extends EventEmitter {
         this.busyTransport = null;   // learned: the transport turned parallel requests away (true) or not (false)
         this.lastVolley = null;      // { n, answered, spreadMs, busy, tries, ms }
         this.runs = []; this.restUntil = 0;
+        this._indAt = null;          // when the turn signals were last commanded (kept across runs)
     }
+
+    /** How long until the turn signals may be commanded again (0: now). */
+    _indWait(every) { return this._indAt === null ? 0 : Math.max(0, this._indAt + every - this.now()); }
 
     _say(note, type) { this.note = note; this.noteType = type || 'dim'; this.emit('change'); }
 
@@ -193,7 +207,7 @@ class Sequencer extends EventEmitter {
         };
         this.diag.on('frame', onFrame);
         const sends = new Array(n);
-        const rel = (this.learned[n] && this.learned[n].rel) || [];
+        const known = this._known(n), rel = (known && known.rel) || [];
         const ticksFor = (k, at) => {
             if (endAt === null) return 0;
             const lag = this.busyTransport ? 0 : (rel[k] || 0);
@@ -266,9 +280,25 @@ class Sequencer extends EventEmitter {
 
     /** How far ahead of a volley its shared end goes: the spread learned for n lamps, or a first guess. */
     lead(n) {
-        const L = this.learned[n];
-        if (!L || L.spread === null) return n > 1 ? (n - 1) * FIRST_GUESS_MS + LEAD_MARGIN_MS : 0;
+        const L = this._known(n);
+        if (!L) return n > 1 ? (n - 1) * FIRST_GUESS_MS + LEAD_MARGIN_MS : 0;
         return L.spread * 1.1 + LEAD_MARGIN_MS;
+    }
+
+    /**
+     * What is known about a volley of n lamps: learned for n, else scaled from the nearest size learned (the
+     * per-request step and the lags by position carry over), else null. The turn signals' pace makes volleys
+     * alternate between two sizes, and a size seen for the first time still lines up this way.
+     */
+    _known(n) {
+        const L = this.learned[n];
+        if (L && L.spread !== null) return L;
+        const m = Object.keys(this.learned).map(Number).filter((k) => k > 1 && this.learned[k].spread !== null)
+            .sort((a, b) => Math.abs(a - n) - Math.abs(b - n))[0];
+        if (!m) return null;
+        const S = this.learned[m], step = S.spread / (m - 1), rel = [];
+        for (let k = 0; k < n; k++) rel.push(k < S.rel.length ? S.rel[k] : k * step);
+        return { spread: Math.max(0, n - 1) * step, rel };
     }
 
     _rest(t0) {
@@ -312,6 +342,8 @@ class Sequencer extends EventEmitter {
         if (why) { this._say('Not started: ' + why, 'warn'); return; }
         const flashMs = FLASH_MS.indexOf(+o.flashMs) >= 0 ? +o.flashMs : 150;
         const dark = DARK_MS[o.rate] !== undefined ? DARK_MS[o.rate] : DARK_MS.normal;
+        const indEvery = IND_EVERY_MS.indexOf(+o.indEveryMs) >= 0 ? +o.indEveryMs : IND_EVERY_DEFAULT;
+        const isInd = (k) => IND.indexOf(k) >= 0;
         this.running = pattern; this.runLimited = limited; this._stop = false;
         this._woken = new Promise((r) => { this._wake = r; });
         this._say(pattern === 'hold' ? 'Holding on...' : 'Starting...');
@@ -333,6 +365,12 @@ class Sequencer extends EventEmitter {
                     // the original sequencer: one light at a time (one-light volleys), so a refusal names the light
                     for (const name of names.filter((k) => !this.unsupported[k])) {
                         if ((end = stopWhy())) break;
+                        // a turn signal waits for its pace (the left and right ones are one after the other here)
+                        if (isInd(name)) {
+                            const w = this._indWait(indEvery);
+                            if (w > 0) { await this._pause(w); if ((end = stopWhy())) break; }
+                            this._indAt = this.now();
+                        }
                         const v = await this._volley([name], this.now() + flashMs, Math.ceil(flashMs / 10));
                         used[name] = true;
                         if (v.refused && /NRC (12|31)/.test(v.refused)) {
@@ -353,8 +391,14 @@ class Sequencer extends EventEmitter {
                     if (end) break;
                     continue;
                 }
-                const live = names.filter((k) => !this.unsupported[k]);
+                const all = names.filter((k) => !this.unsupported[k]);
+                if (!all.length) { end = ['Stopped: none of the lights selected is on this car', 'warn']; break; }
+                // the turn signals join a beat only when their pace allows; the other lights flash every beat. Hold
+                // keeps them in every refresh: those are ~1.3 s apart, slower than any pace offered
+                const live = pattern === 'hold' || this._indWait(indEvery) === 0 ? all : all.filter((k) => !isInd(k));
+                if (!live.length) { await this._pause(this._indWait(indEvery)); continue; }   // only turn signals selected
                 const at = this.now();
+                if (live.some(isInd)) this._indAt = at;
                 const lit = pattern === 'hold' ? HOLD_MS : flashMs;
                 const lead = this.lead(live.length);
                 const endAt = at + lead + lit;
@@ -400,4 +444,5 @@ class Sequencer extends EventEmitter {
     stop() { this._stop = true; if (this._wake) this._wake(); }
 }
 
-module.exports = { Sequencer, F, ORDER, NAMES, HEADLIGHT, FLASH_MS, DARK_MS, MAX_ON_TICKS, MAX_MS, HOLD_MS, REST_MS };
+module.exports = { Sequencer, F, ORDER, NAMES, HEADLIGHT, IND, IND_EVERY_MS, IND_EVERY_DEFAULT, FLASH_MS, DARK_MS,
+    MAX_ON_TICKS, MAX_MS, HOLD_MS, REST_MS };
