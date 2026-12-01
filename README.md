@@ -10,7 +10,7 @@ and drops the interior and ambient lighting. Every light you select is triggered
 - **Lights.** A toggle for each of the car's own outside light functions: high beam, cornering L / R, front fog,
   indicators L / R, parking L / R, brake, reverse, rear fog and brake flash. Also All and None.
 - **All together.** Each beat, every selected light is lit together and goes dark on the same tick.
-- **Hold on.** Every selected light is lit together and kept lit.
+- **Hold on.** Every selected light is lit together and kept lit. Without a headlight light in the selection, it's lit for as long as you like.
 - **In turn.** The original sequence, one light after another. It also finds any light the car doesn't have and
   leaves it out.
 - **While driving.** As with ambient_config's strobe, it may run while driving, for offroad use. It needs "Allow
@@ -43,9 +43,14 @@ whether the transport passed them in parallel. **The first run on the car will s
 ## Safety
 
 - Every lamp is timed by the body controller itself, for at most 4 s per request. If the app dies, every lamp goes
-  dark by itself within that time.
-- It runs for at most 30 s per press, then rests at least as long (10 s minimum), with a cap of 2 min in any 10.
-  These limits are the same as ambient_config's strobe.
+  dark by itself within that time. This doesn't limit how long a run lasts: Hold keeps re-sending.
+- **Time limit and rest apply only to the headlight units.** If the selection includes the high beam or a cornering
+  light (both live in the headlight assemblies, which take the thermal and mechanical stress), a run lasts at most
+  30 s per press. It then rests at least as long (10 s minimum), with a cap of 2 min of such running in any 10.
+  These are ambient_config's strobe limits. A selection without them, such as reverse, brake, indicators, parking,
+  fogs or brake flash, has **no time limit and no rest**, and doesn't count toward the 2-minute cap. While the
+  headlights rest, those lights can still start.
+  The list is one constant, `HEADLIGHT` in `sequencer.js`.
 - It checks before every beat: Offroad mode on, someone in the car (the car not locked and left), standing still
   or "Allow while driving" on, and under the speed limit. If any check fails, it stops.
 - However it ends (Stop, the lever, a failed check, a refusal, or the time limit), it switches every light it used
@@ -98,13 +103,15 @@ node tools/test_sequencer.js
 The test runs the sequencer through the kit's real `Diag` class against a simulated body controller, in virtual
 time, for each of the three transport behaviours above. It checks that lamps go dark within 20 ms of each other and
 stay lit together for the flash length, that both indicators flash together, and that Hold keeps every lamp lit
-without a gap. It also covers In turn leaving out a light the car refuses, the stops (checks, Stop, 30 s, rest),
-and the offroad checks. It passes on Node 24 and on Node 8.16.2, the head unit's version.
+without a gap. It also covers In turn leaving out a light the car refuses, the stops (checks, Stop), and the
+offroad checks. It checks that the 30 s limit and rest apply only with a headlight light. Without one, a run goes
+past 3 minutes until stopped, restarts at once, and uses none of the headlights' budget. It passes on Node 24 and
+on Node 8.16.2, the head unit's version.
 
 To build the package locally, put the SDK in `oap-sdk/` (from the dev pack; never commit it) and run:
 
 ```bash
-python kit/tools/build.py exterior_lights      # -> dist/exterior_lights@0.1.0.tgz
+python kit/tools/build.py exterior_lights      # -> dist/exterior_lights@<version>.tgz
 ```
 
 ## Not yet verified on the car

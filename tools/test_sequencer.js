@@ -227,15 +227,43 @@ const spreadOf = (xs) => Math.max.apply(null, xs) - Math.min.apply(null, xs);
         ok(!car.sent.length && /Not started: offroad/.test(s.note), 'checks saying no: not started, nothing sent');
     }
 
-    // ---- 30 s a press, then a rest ----
+    // ---- headlight-unit lights: 30 s a press, then a rest (and only they wait for it) ----
     {
         const { s, car, clock } = await make('parallel', { allowed: () => null });
         await clock.run(s.find());
-        await clock.run(s.start({ lights: ['brake', 'reverse'], pattern: 'together' }), 120000);
-        ok(/Done \(30 s/.test(s.note) && clock.now() >= MAX_MS && clock.now() < MAX_MS + 3000, 'ends by itself after 30 s (' + s.note + ' at ' + clock.now() + ' ms)');
+        await clock.run(s.start({ lights: ['high', 'brake', 'reverse'], pattern: 'together' }), 120000);
+        ok(/Done \(30 s/.test(s.note) && clock.now() >= MAX_MS && clock.now() < MAX_MS + 3000, 'with the high beam: ends by itself after 30 s (' + s.note + ' at ' + clock.now() + ' ms)');
         car.sent.length = 0;
-        await clock.run(s.start({ lights: ['brake'], pattern: 'together' }));
-        ok(/rest/.test(s.note) && !car.sent.length, 'right after: resting, nothing sent (' + s.note + ')');
+        await clock.run(s.start({ lights: ['cornL', 'reverse'], pattern: 'together' }));
+        ok(/rest/.test(s.note) && !car.sent.length, 'right after, with a cornering light: resting, nothing sent (' + s.note + ')');
+        // the rest holds back only selections with headlight lights
+        const until = clock.now() + 5000;
+        s.allowed = () => (clock.now() > until ? 'test over' : null);
+        await clock.run(s.start({ lights: ['reverse', 'brake'], pattern: 'together' }), until + 60000);
+        ok(car.sent.some((r) => r.sid === 0x2E) && /test over/.test(s.note), 'during the headlights\' rest, reverse and brake start at once (' + s.note + ')');
+    }
+
+    // ---- no headlight-unit lights: no time limit, no rest, no budget ----
+    for (const [pattern, mode] of [['together', 'parallel'], ['hold', 'busy']]) {
+        const names = ['reverse', 'brake', 'indL', 'indR', 'parkL', 'parkR', 'ess', 'fog', 'rearFog'];
+        const h = { until: 0 };
+        const { s, car, clock } = await make(mode, { allowed: () => null });
+        s.allowed = () => (clock.now() > h.until ? 'test over' : null);
+        await clock.run(s.find());
+        h.until = clock.now() + 200000;                              // 3 min 20 s, over the headlights' 2 min budget
+        await clock.run(s.start({ lights: names, pattern }), 400000);
+        ok(/test over/.test(s.note) && clock.now() >= h.until, pattern + ', no headlight lights: ran past 30 s until the checks stopped it ('
+            + Math.round(clock.now() / 1000) + ' s, "' + s.note + '")');
+        if (pattern === 'hold') ok(names.every((n) => car.lamps[n].length === 1), 'hold, no headlight lights: every lamp lit without a gap for 3 min 20 s');
+        ok(!s.resting(), pattern + ', no headlight lights: no rest afterwards');
+        car.sent.length = 0;
+        h.until = clock.now() + 3000;
+        await clock.run(s.start({ lights: ['reverse'], pattern }), clock.now() + 60000);
+        ok(car.sent.some((r) => r.sid === 0x2E), pattern + ', no headlight lights: starts again at once');
+        car.sent.length = 0;
+        h.until = clock.now() + 3000;
+        await clock.run(s.start({ lights: ['high'], pattern: 'together' }), clock.now() + 60000);
+        ok(car.sent.some((r) => r.sid === 0x2E && r.data[3] === F.high), pattern + ': over 3 min of it used none of the headlights\' budget (the high beam still starts)');
     }
 
     // ---- stop: lamps handed back at once ----

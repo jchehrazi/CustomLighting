@@ -14,9 +14,10 @@
  *               flash length, speed, Start / Stop, the flasher-lever start, and the checks that let it run.
  *
  * Like ambient_config's strobe it may run while driving, but only with "Allow while driving" on in the settings,
- * and only up to the speed limit chosen there. It needs Offroad mode on and someone in the car. At most 30 s a press,
- * then it rests. Stop, three lever pulls, a check failing, or the car locked and left stops it and hands every lamp
- * back to the car.
+ * and only up to the speed limit chosen there. It needs Offroad mode on and someone in the car. With a light of the
+ * headlight units selected (high beam, cornering) a run lasts at most 30 s and then rests; without one there is no
+ * time limit and no rest. Stop, three lever pulls, a check failing, or the car locked and left stops it and hands
+ * every lamp back to the car.
  */
 const mgu = require('./kit/mgu');
 const G = require('./kit/gauges');
@@ -134,17 +135,21 @@ mgu.run({
             });
             G.button(cv, t, 44, 372, 160, 44, 'All', () => { settings.set('lights', ORDER.join(',')); return redraw(); }, { key: 'lights-all', busy });
             G.button(cv, t, 216, 372, 160, 44, 'None', () => { settings.set('lights', ''); return redraw(); }, { key: 'lights-none', busy });
+            // which lights bring the time limit and the rest (sequencer.js HEADLIGHT)
+            cv.text('High beam, cornering L / R:', 396, 388, 16, t.dim);
+            cv.text('30 s a press, then a rest.', 396, 408, 16, t.dim);
+            cv.text('All other lights: no time limit.', 396, 428, 16, t.dim);
             // the last beat, as measured: how close to "at the same time" this car's transport lets it be
             const v = seq.lastVolley;
             if (v) {
                 const how = v.n === 1 ? '1 light' : v.n + ' lights';
                 const spread = v.spreadMs === null ? 'no answer' : 'all lit within ' + v.spreadMs + ' ms';
-                cv.text('Last beat: ' + how + ', ' + v.answered + ' answered, ' + spread, 44, 448, 18, t.text);
+                cv.text('Last beat: ' + how + ', ' + v.answered + ' answered, ' + spread, 44, 462, 18, t.text);
                 cv.text(v.busy ? 'The head unit passed them one at a time (' + v.tries + ' sends): they still go dark together.'
-                    : 'Sent all at once (' + v.tries + ' sends).', 44, 474, 18, t.dim);
+                    : 'Sent all at once (' + v.tries + ' sends).', 44, 488, 18, t.dim);
             } else {
-                cv.text('Every selected light is sent at the same time each beat,', 44, 448, 18, t.dim);
-                cv.text('and they all go dark on the same tick.', 44, 474, 18, t.dim);
+                cv.text('Every selected light is sent at the same time each beat,', 44, 462, 18, t.dim);
+                cv.text('and they all go dark on the same tick.', 44, 488, 18, t.dim);
             }
         }
 
@@ -160,11 +165,13 @@ mgu.run({
                 cv.text(label, 822, y, 19, ok ? t.text : t.dim);
             });
             cv.text('Offroad and private property only. Never on public roads.', 796, 254, 19, t.warn, { font: 'bold' });
-            const rest = seq.running ? null : seq.resting();
+            const o = options(settings), busy = !!seq.running;
+            // the rest holds back only a selection with headlight-unit lights in it
+            const limitedSel = seq.limited(o.lights);
+            const rest = seq.running || !limitedSel ? null : seq.resting();
             const note = rest ? 'Resting: ' + rest : seq.note;
             if (note) cv.text(note, 796, 282, 18, seq.noteType === 'warn' && !rest ? t.warn : t.dim);
 
-            const o = options(settings), busy = !!seq.running;
             cv.text('Pattern', 796, 306, 18, t.dim);
             PATTERNS.forEach(([k, n], i) => {
                 G.button(cv, t, 796 + i * 172, 316, 162, 48, n, () => { settings.set('pattern', k); return redraw(); },
@@ -191,7 +198,8 @@ mgu.run({
                 return redraw();
             }, { primary: true, color: on ? t.crit : undefined, key: 'go', confirm: !on, busy: !on && blocked });
             const sel = seq.usable(o.lights).length;
-            cv.text(sel + (sel === 1 ? ' light selected' : ' lights selected') + ' · at most 30 s a press', 796, 474, 18, t.dim);
+            cv.text(sel + (sel === 1 ? ' light selected' : ' lights selected') + ' · '
+                + (limitedSel ? 'headlights: at most 30 s, then a rest' : 'no time limit'), 796, 474, 18, t.dim);
             if (lv) cv.text('Three quick pulls of the flasher lever start or stop it.', 796, 500, 16, t.dim);
         }
 

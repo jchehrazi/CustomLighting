@@ -48,9 +48,12 @@
  * names the light, and that light is left out from then on (unsupported).
  *
  * Safety (kept from strobe.js, plus the volley's own):
- *   - every lamp's time is at most MAX_ON_TICKS (4 s): the body controller ends it by itself;
- *   - at most MAX_MS a press, then a rest at least as long (REST_MS at the least), and at most BUDGET_MS of running
- *     in any BUDGET_WINDOW_MS;
+ *   - every lamp's time is at most MAX_ON_TICKS (4 s): the body controller ends it by itself. This is not a time
+ *     limit on a run (Hold re-sends it). It is what turns every lamp off if the app dies;
+ *   - only for the lights in the headlight units (HEADLIGHT: high beam, cornering L / R; thermal and mechanical
+ *     stress, the reason strobe.js has limits at all): at most MAX_MS a press, then a rest at least as long
+ *     (REST_MS at the least), and at most BUDGET_MS of such running in any BUDGET_WINDOW_MS. A run without any
+ *     of them (reverse, brake, indicators, ...) has no time limit and no rest, and does not count toward either;
  *   - allowed(what) is asked before every beat (offroad setting, someone in the car, parked or "while driving"
  *     allowed, the speed limit). Any "no" stops it;
  *   - however it ends, every function used is switched off (time 0) and the session goes back to default (10 01).
@@ -71,6 +74,9 @@ const ORDER = ['high', 'cornL', 'cornR', 'fog', 'indL', 'indR', 'parkL', 'parkR'
 const NAMES = { high: 'High beam', cornL: 'Cornering L', cornR: 'Cornering R', fog: 'Front fog', indL: 'Indicator L',
     indR: 'Indicator R', parkL: 'Parking L', parkR: 'Parking R', brake: 'Brake', reverse: 'Reverse', rearFog: 'Rear fog',
     ess: 'Brake flash' };
+// the lights in the headlight units: the only ones held to a time limit, a rest and a budget (their LED modules'
+// heat and the assembly's moving parts). Every other light runs for as long as it is asked to
+const HEADLIGHT = ['high', 'cornL', 'cornR'];
 
 const MAX_ON_TICKS = 400;        // 4 s: the most any one request lights a lamp
 const MIN_TICKS = 3;             // 30 ms
@@ -82,9 +88,10 @@ const HOLD_OVERLAP_MS = 700;     // ...and the next refresh lands this long befo
 const REPLY_MS = 1500;           // a volley's replies: given up after this long with nothing sent or answered
 const RETRY_MS = 20;             // the retry worker's pause after a busy verdict
 const MAX_TRIES = 200;           // per request: 200 x 20 ms = 4 s of the transport refusing, then give up
+// with a HEADLIGHT light in the run only:
 const MAX_MS = 30000;            // one press: at most this long
-const REST_MS = 10000;
-const BUDGET_MS = 120000;        // at most 2 min of running...
+const REST_MS = 10000;           // then a rest at least as long as it ran, this long at the least
+const BUDGET_MS = 120000;        // at most 2 min of such running...
 const BUDGET_WINDOW_MS = 600000; // ...in any 10
 const LEARN = 0.5;               // weight of the newest volley when the spread shrinks (it grows at once)
 // before anything is learned for a number of lamps: assume one request per ~200 ms (what ambient_config measured on
@@ -287,18 +294,25 @@ class Sequencer extends EventEmitter {
         return ORDER.filter((k) => (lights || []).indexOf(k) >= 0 && !this.unsupported[k]);
     }
 
+    /** Whether a run of these lights has the time limit and the rest: only with a headlight-unit light in it. */
+    limited(lights) {
+        return this.usable(lights).some((k) => HEADLIGHT.indexOf(k) >= 0);
+    }
+
     start(o) { return this._start(o || {}).catch((e) => { this.running = null; this._say('Stopped: ' + (e && e.message || e), 'warn'); }); }
 
     async _start(o) {
         if (this.running) return;
         const pattern = o.pattern === 'hold' || o.pattern === 'turn' ? o.pattern : 'together';
         const names = this.usable(o.lights);
+        // the time limit, the rest and the budget only with a headlight-unit light in the run
+        const limited = this.limited(o.lights);
         const why = !this.kind ? 'no light functions found on the body controller'
-            : !names.length ? 'no lights selected' : this.resting() || this.allowed(pattern);
+            : !names.length ? 'no lights selected' : (limited && this.resting()) || this.allowed(pattern);
         if (why) { this._say('Not started: ' + why, 'warn'); return; }
         const flashMs = FLASH_MS.indexOf(+o.flashMs) >= 0 ? +o.flashMs : 150;
         const dark = DARK_MS[o.rate] !== undefined ? DARK_MS[o.rate] : DARK_MS.normal;
-        this.running = pattern; this._stop = false;
+        this.running = pattern; this.runLimited = limited; this._stop = false;
         this._woken = new Promise((r) => { this._wake = r; });
         this._say(pattern === 'hold' ? 'Holding on...' : 'Starting...');
         const t0 = this.now(), used = {};
@@ -310,7 +324,7 @@ class Sequencer extends EventEmitter {
                 if (this._stop) return ['Stopped', 'dim'];
                 const no = this.allowed(pattern);
                 if (no) return ['Stopped: ' + no, 'warn'];
-                if (this.now() - t0 > MAX_MS) return ['Done (' + MAX_MS / 1000 + ' s a press)', 'dim'];
+                if (limited && this.now() - t0 > MAX_MS) return ['Done (' + MAX_MS / 1000 + ' s a press with headlight lights)', 'dim'];
                 return null;
             };
             const label = { together: 'All together', hold: 'All on', turn: 'In turn' }[pattern];
@@ -352,7 +366,7 @@ class Sequencer extends EventEmitter {
                 if (v.refused) { end = ['Stopped: refused (' + v.refused + ')' + (live.length > 1 ? ' - run In turn once to find which light' : ''), 'warn']; break; }
                 if (!v.answered) { end = ['Stopped: the body controller did not answer', 'warn']; break; }
                 beats++;
-                if (beats === 1) this._say(label + ' on · ' + live.length + ' lights');
+                if (beats === 1) this._say(label + ' on · ' + live.length + ' lights' + (limited ? '' : ' · no time limit'));
                 if (pattern === 'hold') {
                     // the next refresh before they go dark, the lead and an overlap ahead of it
                     const next = endAt - this.lead(live.length) - HOLD_OVERLAP_MS - this.now();
@@ -368,8 +382,9 @@ class Sequencer extends EventEmitter {
             const names2 = Object.keys(used);
             if (names2.length) await this._volley(names2, null, 0).catch(() => null);
             await this._ask(0x10, [0x01]);
-            this.running = null;
-            if (beats > 0) this._rest(t0);
+            this.running = null; this.runLimited = false;
+            // a rest, and time counted toward the budget, only after a run with headlight-unit lights
+            if (beats > 0 && limited) this._rest(t0);
             const msg = end || ['Stopped', 'dim'];
             this.log.info('sequencer: ' + msg[0] + ' after ' + beats + ' beats (' + pattern + ')');
             this._say(msg[0], msg[1]);
@@ -385,4 +400,4 @@ class Sequencer extends EventEmitter {
     stop() { this._stop = true; if (this._wake) this._wake(); }
 }
 
-module.exports = { Sequencer, F, ORDER, NAMES, FLASH_MS, DARK_MS, MAX_ON_TICKS, MAX_MS, HOLD_MS, REST_MS };
+module.exports = { Sequencer, F, ORDER, NAMES, HEADLIGHT, FLASH_MS, DARK_MS, MAX_ON_TICKS, MAX_MS, HOLD_MS, REST_MS };
