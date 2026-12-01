@@ -26,7 +26,7 @@ const Car = require('./kit/car');
 const Parked = require('./kit/parked');
 const { Sequencer, ORDER, NAMES, FLASH_MS } = require('./sequencer');
 const Gate = require('./gate');
-const { Lever, beamOf } = require('./lever');
+const { LeverControl } = require('./levercontrol');
 
 const W = 1600, H = 520;
 const PATTERNS = [['together', 'All together'], ['hold', 'Hold on'], ['turn', 'In turn']];
@@ -84,23 +84,16 @@ mgu.run({
         };
         find();
 
-        // the flasher lever: three quick pulls start the page as set, three more stop it. Our own high beam flashes
-        // may show in the same signal, so the moments we flash it ourselves are left out.
-        const lever = new Lever();
+        // the flasher lever (levercontrol.js): three quick pulls start the page as set, three more stop any run,
+        // however it was started. The signal is read 10 times a second (a quick pull is shorter than a slower read).
+        const leverCtl = new LeverControl({
+            seq, log, enabled: () => settings.get('lever') === true, blocked: () => Gate.why(checks()), options: () => options(settings),
+        });
         let leverWatch = null;
         const watchLever = () => {
             if (leverWatch || settings.get('lever') !== true) return;
             leverWatch = Promise.resolve(signals.watch('de.bmw.infotainment.vehicle.Vehicle2', '1', {
-                statusLightStatus: (v) => {
-                    const t = Date.now();
-                    if (settings.get('lever') !== true || seq.ownHigh(t)) return;
-                    if (!lever.beam(beamOf(v && v.statusMainBeam_headlightFlasher), t)) return;
-                    lever.cool(t);
-                    if (seq.running) { log.info('sequencer: stopped with the flasher lever'); seq.stop(); return; }
-                    if (!seq.kind || Gate.why(checks())) return;
-                    log.info('sequencer: started with the flasher lever');
-                    seq.start(options(settings));
-                },
+                statusLightStatus: (v) => { leverCtl.signal(v, Date.now()); },
             }, log, { pollMs: 100 })).catch((e) => { leverWatch = null; log.warn('flasher lever: ' + (e && e.message || e)); });
         };
         watchLever();
@@ -200,7 +193,10 @@ mgu.run({
             const sel = seq.usable(o.lights).length;
             cv.text(sel + (sel === 1 ? ' light selected' : ' lights selected') + ' · '
                 + (limitedSel ? 'headlights: at most 30 s, then a rest' : 'no time limit'), 796, 474, 18, t.dim);
-            if (lv) cv.text('Three quick pulls of the flasher lever start or stop it.', 796, 500, 16, t.dim);
+            // the lever stops any run without the high beam; with it, our own flashes hide the pulls (levercontrol.js)
+            if (lv) cv.text(seq.usable(o.lights).indexOf('high') >= 0
+                ? 'Lever: three quick pulls start it. With the high beam in it, stop it here.'
+                : 'Lever: three quick pulls start it, three more stop it.', 796, 500, 16, t.dim);
         }
 
         let rendering = false;

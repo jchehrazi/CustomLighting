@@ -15,7 +15,9 @@ and drops the interior and ambient lighting. Every light you select is triggered
   leaves it out.
 - **While driving.** As with ambient_config's strobe, it may run while driving, for offroad use. It needs "Allow
   while driving" switched on, and stays under the speed limit set beside it: 15, 30 (default) or 50 mph, or no limit.
-- **Flasher lever.** Optionally, three quick pulls start it and three more stop it.
+- **Flasher lever.** Optionally (the Lever setting), three quick pulls start the sequence as the page is set. Three
+  more stop it, however it was started (screen or lever) and however long it has run. That includes a sequence
+  without headlight lights, which has no time limit. A single flash, or pulls too slow, don't count.
 
 ## Why ambient_config's light show was one-at-a-time, and what changed
 
@@ -82,6 +84,7 @@ apps/exterior_lights/
   sequencer.js           the lamps: volleys, timing learned per transport, the safety limits
   gate.js                when it may run (pure, tested)
   lever.js               three quick pulls of the flasher lever (from ambient_config)
+  levercontrol.js        the lever wired to the sequencer: start, stop (pure, tested)
   icon.png               the tile (tools/make_icon.js)
   NOTICE                 licences of the derived code and the kit, shipped inside the package
 kit/                     MGU App Kit runtime and build tools, vendored unchanged from
@@ -105,8 +108,10 @@ time, for each of the three transport behaviours above. It checks that lamps go 
 stay lit together for the flash length, that both indicators flash together, and that Hold keeps every lamp lit
 without a gap. It also covers In turn leaving out a light the car refuses, the stops (checks, Stop), and the
 offroad checks. It checks that the 30 s limit and rest apply only with a headlight light. Without one, a run goes
-past 3 minutes until stopped, restarts at once, and uses none of the headlights' budget. It passes on Node 24 and
-on Node 8.16.2, the head unit's version.
+past 3 minutes until stopped, restarts at once, and uses none of the headlights' budget. The flasher lever, read
+every 100 ms as on the car, starts a run and stops it, after 45 s and in every pattern, including a run started on
+the screen. A single pull or slow pulls don't stop it. It passes on Node 24 and on Node 8.16.2, the head unit's
+version.
 
 To build the package locally, put the SDK in `oap-sdk/` (from the dev pack; never commit it) and run:
 
@@ -122,6 +127,9 @@ python kit/tools/build.py exterior_lights      # -> dist/exterior_lights@<versio
   them out. In All together, a refusal stops the run and says to run In turn once.
 - **Whether a light asked for again while lit carries on without a flicker.** Hold relies on this, as does a volley
   re-sent after the body controller says busy.
-- **Whether the flasher-lever signal shows the app's own high-beam flashes.** The app ignores the lever during its
-  own high-beam flashes. With the high beam in a Hold, the lever can't stop it; use Stop, or let the 30 s run out.
+- **Whether the flasher-lever signal shows the app's own high-beam flashes.** If it does, those flashes must not
+  count as pulls, so the app ignores the lever while it is flashing the high beam itself. Lever stop is therefore
+  reliable for any sequence **without the high beam**. With the high beam in the sequence, a pull can be missed,
+  and in Hold the beam never goes dark, so a pull can't be seen at all. The page says to use Stop there, or the
+  30 s limit ends it.
 - **ambient_config side by side.** Both apps talk to the same body controller, so run only one at a time.

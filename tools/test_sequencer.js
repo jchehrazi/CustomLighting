@@ -21,6 +21,7 @@ const ROOT = path.join(__dirname, '..');
 const { Diag } = require(path.join(ROOT, 'kit', 'runtime', 'diag.js'));
 const { Sequencer, F, ORDER, MAX_ON_TICKS, MAX_MS } = require(path.join(ROOT, 'apps', 'exterior_lights', 'sequencer.js'));
 const Gate = require(path.join(ROOT, 'apps', 'exterior_lights', 'gate.js'));
+const { LeverControl } = require(path.join(ROOT, 'apps', 'exterior_lights', 'levercontrol.js'));
 
 let fails = 0, checks = 0;
 const ok = (c, msg) => { checks++; if (!c) { fails++; console.log('FAIL ' + msg); } else if (process.env.VERBOSE) console.log('ok   ' + msg); };
@@ -286,6 +287,95 @@ const spreadOf = (xs) => Math.max.apply(null, xs) - Math.min.apply(null, xs);
         clock.sleep(700).then(() => { seen = s.ownHigh(clock.now()); });
         await clock.run(s.start({ lights: ['high', 'brake'], pattern: 'together' }), 60000);
         ok(seen === true && !s.ownHigh(clock.now()), 'ownHigh: true mid-run with the high beam, false once stopped');
+    }
+
+    // ---- the flasher lever (levercontrol.js), read every 100 ms as the car's signal is ----
+    {
+        const ON = { statusMainBeam_headlightFlasher: 'EIN' }, OFF = { statusMainBeam_headlightFlasher: 'AUS' };
+        const NON_HEAD = ['reverse', 'brake', 'indL', 'indR'];
+        /** A lever scene: the real sequencer and the fake car, the beam polled every 100 ms, scene(api) driving it. */
+        async function leverScene(o, scene) {
+            const { s, car, clock } = await make('parallel', { allowed: () => null });
+            await clock.run(s.find());
+            const acts = [], st = { beam: false, done: false };
+            const lc = new LeverControl({ seq: s, enabled: () => o.enabled !== false, blocked: () => o.blocked || null,
+                options: () => ({ lights: o.lights || NON_HEAD, pattern: o.pattern || 'hold' }) });
+            const poll = (async () => {
+                while (!st.done) { const a = lc.signal(st.beam ? ON : OFF, clock.now()); if (a) acts.push(a); await clock.sleep(100); }
+            })();
+            // three quick pulls: 300 ms each, 500 ms apart, after the beam has been off a while
+            const pulls = async (n, gapMs) => {
+                await clock.sleep(1200);
+                let released = null;
+                for (let i = 0; i < (n || 3); i++) { st.beam = true; await clock.sleep(300); st.beam = false; released = clock.now(); await clock.sleep(gapMs || 500); }
+                return released;                                 // when the last pull let go
+            };
+            const until = async (cond, ms) => { const t = clock.now(); while (!cond() && clock.now() - t < ms) await clock.sleep(50); };
+            const out = await clock.run((async () => { const r = await scene({ s, clock, pulls, until }); st.done = true; await poll; return r; })(), 400000);
+            return { s, car, clock, acts, out };
+        }
+
+        // started with three pulls, a run without headlight lights; past 30 s, three more pulls stop it
+        {
+            const { s, car, clock, acts, out } = await leverScene({ pattern: 'hold' }, async ({ s, clock, pulls, until }) => {
+                await pulls();
+                const started = s.running;
+                await clock.sleep(45000);
+                const later = s.running;
+                const released = await pulls();
+                await until(() => !s.running, 5000);
+                return { started, later, released };
+            });
+            const darkAt = Math.max.apply(null, NON_HEAD.map((n) => car.lamps[n][car.lamps[n].length - 1].off));
+            out.took = darkAt - out.released;
+            ok(out.started === 'hold' && acts[0] === 'start', 'lever: three pulls start a run without headlight lights');
+            ok(out.later === 'hold', 'lever: still running 45 s later (no time limit)');
+            ok(acts[1] === 'stop' && acts.length === 2 && !s.running && s.note === 'Stopped', 'lever: three more pulls stop it (' + acts.join(', ') + ', "' + s.note + '")');
+            ok(NON_HEAD.every((n) => car.lamps[n].every((iv) => iv.off <= clock.now())) && out.took < 2000,
+                'lever: every light dark ' + out.took + ' ms after the third pull is let go');
+        }
+        // a run started on the screen: the lever stops it too, in each pattern
+        for (const pattern of ['together', 'hold', 'turn']) {
+            const { s, acts } = await leverScene({ pattern }, async ({ s, clock, pulls, until }) => {
+                s.start({ lights: NON_HEAD, pattern, flashMs: 150 });
+                await clock.sleep(40000);
+                await pulls();
+                await until(() => !s.running, 5000);
+            });
+            ok(acts.join() === 'stop' && !s.running && s.note === 'Stopped', 'lever: stops a run started on the screen (' + pattern + ', after 40 s)');
+        }
+        // the Lever setting off: pulls do nothing, the run carries on
+        {
+            const { s, acts, out } = await leverScene({ enabled: false }, async ({ s, clock, pulls }) => {
+                s.start({ lights: NON_HEAD, pattern: 'hold' });
+                await clock.sleep(5000);
+                await pulls();
+                const r = s.running;
+                s.stop();
+                await clock.sleep(3000);
+                return r;
+            });
+            ok(!acts.length && out === 'hold', 'lever setting off: three pulls neither start nor stop it');
+        }
+        // not a set of three: one flash, or pulls too far apart, leaves the run alone
+        {
+            const { s, acts, out } = await leverScene({}, async ({ s, clock, pulls }) => {
+                s.start({ lights: NON_HEAD, pattern: 'together' });
+                await clock.sleep(5000);
+                await pulls(1);
+                await pulls(3, 2000);
+                const r = s.running;
+                s.stop();
+                await clock.sleep(3000);
+                return r;
+            });
+            ok(!acts.length && out === 'together', 'lever: a single flash or slow pulls do not stop it');
+        }
+        // the offroad checks saying no: three pulls do not start it
+        {
+            const { acts } = await leverScene({ blocked: 'offroad mode switched on (settings): no' }, async ({ pulls }) => { await pulls(); });
+            ok(!acts.length, 'lever: no start while the offroad checks say no');
+        }
     }
 
     // ---- the gate ----

@@ -2,7 +2,7 @@
   "id": "exterior_lights",
   "title": "Exterior lights",
   "description": "The light-show sequencer for the outside lights only, with every selected light triggered at the same time: flashed together, held on together, or in turn. Offroad and private property only.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "vendor": "custom",
   "loggingId": "EXLT",
   "iconGlyph": "EX",
