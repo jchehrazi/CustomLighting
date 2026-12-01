@@ -1,0 +1,13 @@
+# BMW's oap-sdk is not redistributable. The head unit generates it from a donor app of its own when the Store
+# builds this repo (mgu-repo.json "sdk": "oap-sdk"); a local build copies it in from the dev pack. Never commit it.
+oap-sdk/
+
+# Build output. A package built with the SDK in place embeds it, so it stays local too.
+dist/
+preview/
+*.mgu
+*.tgz
+
+# Python bytecode from the vendored build tools.
+__pycache__/
+*.pyc

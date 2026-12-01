@@ -1,0 +1,4 @@
+# Unix line endings in the working tree on every OS: the build runs on the head unit
+* text=auto eol=lf
+*.png binary
+*.pack binary

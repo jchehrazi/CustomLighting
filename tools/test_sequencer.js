@@ -1,0 +1,279 @@
+'use strict';
+/*
+ * The sequencer (apps/exterior_lights/sequencer.js) against a simulated body controller, through the kit's REAL Diag class
+ * (kit/runtime/diag.js) on a fake TASU transport, in virtual time.
+ *
+ * The question it answers: do the selected lamps light together and go dark together? The fake car records
+ * every lamp's on / off interval as the body controller would run it: lit from when it carries out the request,
+ * for <ticks> x 10 ms, a lamp asked for again while lit takes the new time. That is checked against three ways
+ * the head unit's transport might behave, because which one this car is has not been measured yet:
+ *
+ *   parallel  takes every request at once and passes them on together
+ *   busy      refuses a request while one is in flight (APP_REQUEST_TEMPORARILY_NOT_ACCEPTED), ~200 ms each
+ *   queue     takes every request at once but hands them to the body controller one by one, 200 ms apart
+ *
+ *   node tools/test_sequencer.js
+ */
+const path = require('path');
+const EventEmitter = require('events');
+
+const ROOT = path.join(__dirname, '..');
+const { Diag } = require(path.join(ROOT, 'kit', 'runtime', 'diag.js'));
+const { Sequencer, F, ORDER, MAX_ON_TICKS, MAX_MS } = require(path.join(ROOT, 'apps', 'exterior_lights', 'sequencer.js'));
+const Gate = require(path.join(ROOT, 'apps', 'exterior_lights', 'gate.js'));
+
+let fails = 0, checks = 0;
+const ok = (c, msg) => { checks++; if (!c) { fails++; console.log('FAIL ' + msg); } else if (process.env.VERBOSE) console.log('ok   ' + msg); };
+const info = (msg) => console.log('     ' + msg);
+const log = { info() {}, warn() {}, error() {} };
+const NAME_OF = {}; Object.keys(F).forEach((k) => { NAME_OF[F[k]] = k; });
+
+/* ---------------- virtual time ---------------- */
+
+function vclock() {
+    let t = 0, n = 0;
+    const q = [];
+    const sleep = (ms) => new Promise((r) => q.push({ at: t + Math.max(0, ms || 0), r, n: n++ }));
+    const turn = () => new Promise((r) => setImmediate(r));
+    async function run(p, limitMs) {
+        let done = false, val, err;
+        p.then((v) => { done = true; val = v; }, (e) => { done = true; err = e; });
+        while (!done) {
+            await turn(); await turn();
+            if (done) break;
+            if (!q.length) throw new Error('stalled at ' + t + ' ms');
+            q.sort((a, b) => a.at - b.at || a.n - b.n);
+            const e = q.shift();
+            t = Math.max(t, e.at);
+            e.r();
+            if (t > (limitMs || 1e7)) throw new Error('ran past ' + limitMs + ' ms');
+        }
+        if (err) throw err;
+        return val;
+    }
+    return { now: () => t, sleep, run };
+}
+
+/* ---------------- the fake car ---------------- */
+
+function fakeCar(clock, mode, o) {
+    const opt = o || {};
+    const lamps = {};                  // function name -> [{ on, off }]
+    const sent = [];                   // { t, sid, data, verdict }
+    let handler = null, busyUntil = 0, queueFree = 0;
+
+    const reply = (atMs, uds) => clock.sleep(Math.max(0, atMs - clock.now())).then(() => {
+        handler({ udsResponse: Buffer.from([0, 0, 0, 0, 0, 0, 0x40, 0, 0].concat(uds)), errorCode: 'NO_ERROR' });
+    });
+
+    /** The body controller carrying a request out, now. */
+    function execute(sid, data) {
+        const now = clock.now();
+        if (sid === 0x10) return [0x50, data[0], 0, 0x32, 0x01, 0xF4];
+        if (sid === 0x22) return data[0] === 0xD5 && data[1] === 0x42 ? [0x62, 0xD5, 0x42].concat(new Array(20).fill(0)) : [0x7F, 0x22, 0x31];
+        if (sid === 0x2E && data[0] === 0xD5 && data[1] === 0x42) {
+            if (data.length !== 6) return [0x7F, 0x2E, 0x13];
+            if ((opt.refuse || []).indexOf(data[3]) >= 0) return [0x7F, 0x2E, 0x31];
+            const name = NAME_OF[data[3]], ticks = data[4] * 256 + data[5];
+            const l = lamps[name] || (lamps[name] = []);
+            const cur = l.length && l[l.length - 1].off > now ? l[l.length - 1] : null;
+            if (ticks === 0) { if (cur) cur.off = now; } else if (cur) cur.off = now + ticks * 10; else l.push({ on: now, off: now + ticks * 10 });
+            return [0x6E, 0xD5, 0x42];
+        }
+        return [0x7F, sid, 0x11];
+    }
+
+    async function transport(target, sid, data) {
+        await clock.sleep(2);                                   // the SOME/IP call itself
+        const now = clock.now();
+        const rec = { t: now, sid, data };
+        sent.push(rec);
+        if (target !== 0x40) { rec.verdict = 'NO_ERROR'; return 'NO_ERROR'; }
+        if (mode === 'busy') {
+            if (now < busyUntil) { rec.verdict = 'APP_REQUEST_TEMPORARILY_NOT_ACCEPTED'; return rec.verdict; }
+            busyUntil = now + 200;
+            clock.sleep(100).then(() => reply(now + 200, execute(sid, data)));
+        } else if (mode === 'queue') {
+            const at = Math.max(now + 100, queueFree);
+            queueFree = at + 200;
+            clock.sleep(at - now).then(() => reply(clock.now() + 100, execute(sid, data)));
+        } else {
+            clock.sleep(15).then(() => reply(clock.now() + 25, execute(sid, data)));
+        }
+        rec.verdict = 'NO_ERROR';
+        return 'NO_ERROR';
+    }
+
+    const signals = {
+        proxy: async () => ({}),
+        on: async (p, ev, fn) => { handler = fn; },
+        onAvailable: async (p, cb) => cb(true),
+        call: async (p, method, args) => ({ TasuErrorEnum: await transport(args.targetAddress, args.serviceID, Array.prototype.slice.call(args.udsData)) }),
+    };
+    return { signals, lamps, sent };
+}
+
+async function make(mode, o) {
+    const clock = vclock();
+    const car = fakeCar(clock, mode, o);
+    const diag = await new Diag(car.signals, log).init();
+    diag.quiet = true; diag.busyLog = false;
+    const allowed = (o && o.allowed) || (() => (clock.now() > ((o && o.untilMs) || 6000) ? 'test over' : null));
+    const s = new Sequencer({ diag, log, allowed, now: clock.now, sleep: clock.sleep });
+    return { s, car, clock, diag };
+}
+
+/** The k-th interval of every lamp in names: one beat. */
+const beat = (car, names, k) => names.map((n) => (car.lamps[n] || [])[k]).filter(Boolean);
+const spreadOf = (xs) => Math.max.apply(null, xs) - Math.min.apply(null, xs);
+
+(async () => {
+    // ---- found with a read only ----
+    {
+        const { s, car, clock } = await make('parallel');
+        ok(await clock.run(s.find()) === 'fn' && car.sent.every((r) => r.sid === 0x22), 'found the light functions with reads only');
+    }
+
+    // ---- all together, under each transport ----
+    const SETS = [['indL', 'indR', 'brake', 'reverse'], ORDER.slice()];
+    for (const mode of ['parallel', 'busy', 'queue']) {
+        for (const names of SETS) {
+            const flashMs = 150;
+            const { s, car, clock } = await make(mode, { untilMs: 9000 });
+            await clock.run(s.find());
+            car.sent.length = 0;
+            await clock.run(s.start({ lights: names, pattern: 'together', flashMs, rate: 'normal' }), 60000);
+            const tag = mode + ', ' + names.length + ' lights';
+            const beats = Math.min.apply(null, names.map((n) => (car.lamps[n] || []).length));
+            ok(beats >= 3, tag + ': at least 3 beats ran (' + beats + ')');
+            // the first volley: every request sent at the same moment (not one after another's reply)
+            const firstTimes = car.sent.filter((r) => r.sid === 0x2E).slice(0, names.length).map((r) => r.t);
+            ok(spreadOf(firstTimes) === 0, tag + ': the first volley\'s ' + names.length + ' requests all sent at the same moment');
+            // from the second beat (the first one learns the transport): dark together, lit together for the flash
+            let worstEnd = 0, worstOverlap = 1e9, worstOn = 0;
+            for (let k = 1; k < beats; k++) {
+                const b = beat(car, names, k);
+                if (b.length !== names.length) continue;
+                worstEnd = Math.max(worstEnd, spreadOf(b.map((x) => x.off)));
+                worstOn = Math.max(worstOn, spreadOf(b.map((x) => x.on)));
+                worstOverlap = Math.min(worstOverlap, Math.min.apply(null, b.map((x) => x.off)) - Math.max.apply(null, b.map((x) => x.on)));
+            }
+            ok(worstEnd <= 20, tag + ': every lamp goes dark within 20 ms of the others (worst ' + worstEnd + ' ms)');
+            ok(worstOverlap >= flashMs - 20, tag + ': all lit together at least the flash length (worst ' + worstOverlap + ' ms)');
+            if (mode === 'parallel') ok(worstOn <= 20, tag + ': and they light within 20 ms of each other (' + worstOn + ' ms)');
+            info(tag + ': ' + beats + ' beats, lit within ' + worstOn + ' ms, dark within ' + worstEnd + ' ms, all lit together ' + worstOverlap + ' ms'
+                + ', lead ' + Math.round(s.lead(names.length)) + ' ms');
+            const ticks = car.sent.filter((r) => r.sid === 0x2E).map((r) => r.data[4] * 256 + r.data[5]);
+            ok(ticks.every((x) => x <= MAX_ON_TICKS), tag + ': no request lights a lamp longer than ' + MAX_ON_TICKS * 10 + ' ms');
+            const end = clock.now();
+            ok(names.every((n) => car.lamps[n].every((iv) => iv.off <= end)), tag + ': every lamp dark when it has stopped');
+            const last = car.sent[car.sent.length - 1];
+            ok(last.sid === 0x10 && last.data[0] === 0x01, tag + ': ends in the default session');
+            ok(/test over/.test(s.note) && !s.running, tag + ': stopped by the checks, with the reason shown (' + s.note + ')');
+        }
+    }
+
+    // ---- both indicators: the user's case ----
+    {
+        const { s, car, clock } = await make('parallel', { untilMs: 3000 });
+        await clock.run(s.find());
+        await clock.run(s.start({ lights: ['indL', 'indR'], pattern: 'together', flashMs: 250 }), 60000);
+        const L = car.lamps.indL, R = car.lamps.indR;
+        ok(L.length === R.length && L.every((iv, k) => Math.abs(iv.on - R[k].on) <= 10 && Math.abs(iv.off - R[k].off) <= 10),
+            'both indicators flash together on every beat (' + L.length + ' beats)');
+    }
+
+    // ---- hold on: every lamp lit without a gap until it stops ----
+    for (const mode of ['parallel', 'busy']) {
+        const names = ['high', 'brake', 'reverse', 'indL', 'indR'];
+        const { s, car, clock } = await make(mode, { untilMs: 8000 });
+        await clock.run(s.find());
+        await clock.run(s.start({ lights: names, pattern: 'hold' }), 60000);
+        ok(names.every((n) => car.lamps[n].length === 1), mode + ', hold: every lamp lit once and kept lit (no gap) until stopped');
+        const lastOn = Math.max.apply(null, names.map((n) => car.lamps[n][0].on));
+        const firstOff = Math.min.apply(null, names.map((n) => car.lamps[n][0].off));
+        ok(firstOff - lastOn > 5000, mode + ', hold: all lit together for ' + (firstOff - lastOn) + ' ms');
+    }
+
+    // ---- in turn: the original, one at a time; a light the car does not have is left out ----
+    {
+        const names = ['high', 'fog', 'indL', 'indR', 'brake'];
+        const { s, car, clock } = await make('parallel', { untilMs: 6000, refuse: [F.fog] });
+        await clock.run(s.find());
+        await clock.run(s.start({ lights: names, pattern: 'turn', flashMs: 150, rate: 'fast' }), 60000);
+        const all = [];
+        names.forEach((n) => (car.lamps[n] || []).forEach((iv) => all.push(iv)));
+        all.sort((a, b) => a.on - b.on);
+        ok(all.every((iv, i) => i === 0 || iv.on >= all[i - 1].off), 'in turn: never two lamps lit at once');
+        ok(s.unsupported.fog && !(car.lamps.fog || []).length, 'in turn: the front fog refused (NRC 31) is marked not on this car');
+        ok(car.lamps.brake && car.lamps.brake.length >= 2, 'in turn: carries on with the others after the refusal');
+    }
+
+    // ---- together with a light the car refuses: stops, and says how to find which ----
+    {
+        const { s, car, clock } = await make('parallel', { refuse: [F.rearFog] });
+        await clock.run(s.find());
+        await clock.run(s.start({ lights: ['brake', 'rearFog'], pattern: 'together' }), 60000);
+        ok(/refused \(NRC 31\).*In turn/.test(s.note) && !s.running, 'together, a refusal: stopped, In turn suggested (' + s.note + ')');
+        ok(!(car.lamps.brake || []).some((iv) => iv.off > clock.now()), 'together, a refusal: the brake light handed back');
+    }
+
+    // ---- the checks: nothing sent when they say no ----
+    {
+        const { s, car, clock } = await make('parallel', { allowed: () => 'offroad mode switched on (settings): no' });
+        await clock.run(s.find());
+        car.sent.length = 0;
+        await clock.run(s.start({ lights: ORDER, pattern: 'together' }));
+        ok(!car.sent.length && /Not started: offroad/.test(s.note), 'checks saying no: not started, nothing sent');
+    }
+
+    // ---- 30 s a press, then a rest ----
+    {
+        const { s, car, clock } = await make('parallel', { allowed: () => null });
+        await clock.run(s.find());
+        await clock.run(s.start({ lights: ['brake', 'reverse'], pattern: 'together' }), 120000);
+        ok(/Done \(30 s/.test(s.note) && clock.now() >= MAX_MS && clock.now() < MAX_MS + 3000, 'ends by itself after 30 s (' + s.note + ' at ' + clock.now() + ' ms)');
+        car.sent.length = 0;
+        await clock.run(s.start({ lights: ['brake'], pattern: 'together' }));
+        ok(/rest/.test(s.note) && !car.sent.length, 'right after: resting, nothing sent (' + s.note + ')');
+    }
+
+    // ---- stop: lamps handed back at once ----
+    {
+        const { s, car, clock } = await make('busy', { allowed: () => null });
+        await clock.run(s.find());
+        const run = s.start({ lights: ['high', 'brake', 'reverse'], pattern: 'hold' });
+        clock.sleep(3000).then(() => s.stop());
+        await clock.run(run, 60000);
+        const t = clock.now();
+        ok(['high', 'brake', 'reverse'].every((n) => car.lamps[n].every((iv) => iv.off <= t)) && s.note === 'Stopped', 'Stop: every lamp dark, "Stopped"');
+        ok(t < 5000, 'Stop: it ends within about a volley of the press (' + (t - 3000) + ' ms)');
+    }
+
+    // ---- our own high beam is not a lever pull ----
+    {
+        const { s, clock } = await make('parallel', { untilMs: 2000 });
+        await clock.run(s.find());
+        let seen = null;
+        clock.sleep(700).then(() => { seen = s.ownHigh(clock.now()); });
+        await clock.run(s.start({ lights: ['high', 'brake'], pattern: 'together' }), 60000);
+        ok(seen === true && !s.ownHigh(clock.now()), 'ownHigh: true mid-run with the high beam, false once stopped');
+    }
+
+    // ---- the gate ----
+    {
+        const base = { offroad: true, away: false, moving: false, speedKmh: 0, whileDriving: false, maxKmh: 48 };
+        const g = (o) => Gate.why(Gate.checks(Object.assign({}, base, o)));
+        ok(g({}) === null, 'gate: parked, offroad on: may run');
+        ok(/offroad/.test(g({ offroad: false })), 'gate: offroad mode off: no');
+        ok(/someone/.test(g({ away: true })), 'gate: nobody in the car: no');
+        ok(/standing still/.test(g({ moving: true, speedKmh: 20 })), 'gate: driving without "allow while driving": no');
+        ok(g({ moving: true, speedKmh: 40, whileDriving: true }) === null, 'gate: driving 40 km/h, allowed, limit 30 mph: may run');
+        ok(/speed limit \(30 mph\)/.test(g({ moving: true, speedKmh: 60, whileDriving: true })), 'gate: 60 km/h over the 30 mph limit: no');
+        ok(g({ moving: true, speedKmh: 150, whileDriving: true, maxKmh: 0 }) === null, 'gate: "No limit": may run at any speed');
+        ok(/speed limit/.test(g({ moving: true, speedKmh: null, whileDriving: true })), 'gate: moving with no speed read and a limit set: no');
+    }
+
+    console.log((fails ? 'FAILED ' + fails + ' of ' : 'all ') + checks + ' checks' + (fails ? '' : ' passed'));
+    process.exit(fails ? 1 : 0);
+})().catch((e) => { console.log('ERROR ' + (e && e.stack || e)); process.exit(2); });

@@ -1,0 +1,120 @@
+# Exterior lights: an all-at-once light sequencer for the BMW MGU (iDrive 7)
+
+> **Offroad and private property only.** Flashing a car's outside lights on a public road is illegal and
+> dangerous to other drivers. Every part of this app is off until you switch Offroad mode on.
+
+An app for the MGU Store. It takes the exterior-light half of
+[ambient_config](https://github.com/cauliflowermossgrape/idrive7-apps)'s strobe and light show, the "sequencer",
+and drops the interior and ambient lighting. Every light you select is triggered **at the same time**.
+
+- **Lights.** A toggle for each of the car's own outside light functions: high beam, cornering L / R, front fog,
+  indicators L / R, parking L / R, brake, reverse, rear fog and brake flash. Also All and None.
+- **All together.** Each beat, every selected light is lit together and goes dark on the same tick.
+- **Hold on.** Every selected light is lit together and kept lit.
+- **In turn.** The original sequence, one light after another. It also finds any light the car doesn't have and
+  leaves it out.
+- **While driving.** As with ambient_config's strobe, it may run while driving, for offroad use. It needs "Allow
+  while driving" switched on, and stays under the speed limit set beside it: 15, 30 (default) or 50 mph, or no limit.
+- **Flasher lever.** Optionally, three quick pulls start it and three more stop it.
+
+## Why ambient_config's light show was one-at-a-time, and what changed
+
+The lamps are the body controller's light functions: `2E D542 00 <function> <time>` (`LEUCHTEN_FUNKTION`) switches
+one function on for `<time> x 10 ms`, and the body controller then switches it off by itself. It keeps a separate
+timer for each function, so the car can light brake, reverse and both indicators at once.
+
+ambient_config's show `await`ed each lamp's reply, and then a gap, before sending the next request. So two lamps
+were never asked for at the same moment, and both indicators flashed one after the other.
+
+Here each beat is a **volley**. Every selected light's request goes out at once. Each request carries its own
+on-time, measured to one shared end time, so all the lamps go dark on the same tick. What happens on the "on" side
+depends on the head unit's diagnostic transport. That transport hasn't been measured on this car yet, so the app
+handles all three possibilities:
+
+| The transport... | The lamps |
+|---|---|
+| passes requests in parallel | light together, go dark together |
+| turns a request away while another is in flight | each turned-away request is sent again the moment the transport frees up, with less on-time. They light as fast as the transport allows and go dark together |
+| takes them all but delivers them one by one | the later lamps' lag is learned from the replies' order. From the second beat on they get less on-time, so they go dark together |
+
+The page shows each beat's measurement: how many lights, how many answered, how close together they lit, and
+whether the transport passed them in parallel. **The first run on the car will show which case it is.**
+
+## Safety
+
+- Every lamp is timed by the body controller itself, for at most 4 s per request. If the app dies, every lamp goes
+  dark by itself within that time.
+- It runs for at most 30 s per press, then rests at least as long (10 s minimum), with a cap of 2 min in any 10.
+  These limits are the same as ambient_config's strobe.
+- It checks before every beat: Offroad mode on, someone in the car (the car not locked and left), standing still
+  or "Allow while driving" on, and under the speed limit. If any check fails, it stops.
+- However it ends (Stop, the lever, a failed check, a refusal, or the time limit), it switches every light it used
+  back off and returns the body controller to its default session.
+- It only reads to find the lamps (`22 D542`). It writes nothing persistent: no coding, and no change to the car's
+  configuration.
+
+## Adding it to the Store
+
+This repository is a Store **repo tree** (`mgu-repo.json`), the same layout `idrive7-apps` uses. The head unit
+builds the app from source with the kit's `build.py`, using the `mgu-python` the Store installs.
+
+1. The repository is private, so the Store needs a GitHub token that can read it. In the Store, either
+   **Sign in with GitHub** (and install the `mgu-store` GitHub App on this repository when the Store shows its QR
+   code), or **Add token** and paste a fine-grained token with read-only *Contents* access to this repository.
+2. **Add source** → `jchehrazi/CustomLighting` → channel **branch** (`main`). Each new commit then shows up as an
+   update.
+3. Install **Exterior lights**. It needs a renderer for its touch buttons. The Store's `mgu-render` already counts.
+
+Car parked and on stable power for any install, as always.
+
+## Repository layout
+
+```
+mgu-repo.json            the Store's manifest: apps/*, built with kit/tools/build.py
+apps/exterior_lights/
+  app.json               manifest: screen, settings, the signals it reads and the diagnostic transport
+  main.js                the page, the offroad checks wired to the car's speed and state, the flasher lever
+  sequencer.js           the lamps: volleys, timing learned per transport, the safety limits
+  gate.js                when it may run (pure, tested)
+  lever.js               three quick pulls of the flasher lever (from ambient_config)
+  icon.png               the tile (tools/make_icon.js)
+  NOTICE                 licences of the derived code and the kit, shipped inside the package
+kit/                     MGU App Kit runtime and build tools, vendored unchanged from
+                         cauliflowermossgrape/idrive7-apps @ 454e47f (MIT, kit/LICENSE)
+tools/
+  test_sequencer.js      the sequencer against a simulated body controller, through the kit's real Diag
+  make_icon.js           draws apps/exterior_lights/icon.png
+```
+
+No BMW code is in this repository. The head unit generates the `oap-sdk` from one of its own apps when it builds
+(`"sdk": "oap-sdk"`). `.gitignore` keeps a local copy out of commits.
+
+## Testing without the car
+
+```bash
+node tools/test_sequencer.js
+```
+
+The test runs the sequencer through the kit's real `Diag` class against a simulated body controller, in virtual
+time, for each of the three transport behaviours above. It checks that lamps go dark within 20 ms of each other and
+stay lit together for the flash length, that both indicators flash together, and that Hold keeps every lamp lit
+without a gap. It also covers In turn leaving out a light the car refuses, the stops (checks, Stop, 30 s, rest),
+and the offroad checks. It passes on Node 24 and on Node 8.16.2, the head unit's version.
+
+To build the package locally, put the SDK in `oap-sdk/` (from the dev pack; never commit it) and run:
+
+```bash
+python kit/tools/build.py exterior_lights      # -> dist/exterior_lights@0.1.0.tgz
+```
+
+## Not yet verified on the car
+
+- **Whether the transport takes requests in parallel.** The app copes with all three cases. The page's last-beat
+  readout will say which one this car is.
+- **Whether every function exists on a US G20.** Front and rear fog may not be fitted. In turn finds them and leaves
+  them out. In All together, a refusal stops the run and says to run In turn once.
+- **Whether a light asked for again while lit carries on without a flicker.** Hold relies on this, as does a volley
+  re-sent after the body controller says busy.
+- **Whether the flasher-lever signal shows the app's own high-beam flashes.** The app ignores the lever during its
+  own high-beam flashes. With the high beam in a Hold, the lever can't stop it; use Stop, or let the 30 s run out.
+- **ambient_config side by side.** Both apps talk to the same body controller, so run only one at a time.

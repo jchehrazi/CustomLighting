@@ -1,0 +1,388 @@
+'use strict';
+/**
+ * sequencer.js - the car's outside lights flashed all together, held on together, or in turn.
+ * For offroad and private-property use only.
+ *
+ * Derived from ambient_config's strobe.js (MGU App Kit, MIT, (c) 2026 cauliflowermossgrape). Only the path that
+ * reaches every outside light is kept: the body controller's light functions.
+ *
+ * The lamps
+ * ---------
+ * LEUCHTEN_FUNKTION on the body controller (BDC, 0x40):
+ *     2E D542 00 <function> <time hi> <time lo>
+ * switches one of the car's own light functions on for <time> x 10 ms. The body controller then switches it off by
+ * itself, so a lamp can never stay on longer than the time it was given, even if this app dies. The car keeps each
+ * function's timer on its own, so many functions can be lit at the same time. A function asked for again while it
+ * is lit takes the new time. Found with a read, 22 D542 (find() only reads).
+ *
+ * All together: volleys, not a queue
+ * ----------------------------------
+ * ambient_config's light show awaited each lamp's reply (and then a gap) before it asked for the next one. So two
+ * lamps were never asked for at the same moment, and both indicators flashed one after the other.
+ *
+ * Here a beat is a *volley*. Every selected function's request is sent at once, without one waiting for another.
+ * Each request carries its own on-time, measured to one shared end time:
+ *
+ *     ticks_k = ceil((endAt - sentAt_k - rel_k) / 10)
+ *
+ * so every lamp in the volley goes dark on the same tick. How they light depends on the head unit's transport,
+ * and the volley handles each case:
+ *
+ *   parallel   the transport passes them all at once: they light together and go dark together.
+ *   busy       the transport turns a request away while an earlier one is in flight
+ *              (APP_REQUEST_TEMPORARILY_NOT_ACCEPTED). Those requests go to one retry worker, which sends them as
+ *              soon as the transport takes them, each with the on-time left until endAt. They light as fast as the
+ *              transport allows and still go dark together.
+ *   queued     the transport takes them all at once but hands them to the body controller one by one. rel_k, the
+ *              learned lag of the k-th request (replies arrive in order), shortens the later lamps' on-time, so they
+ *              still go dark together from the second beat on.
+ *
+ * endAt is set far enough ahead that the last lamp to light is still lit for the flash length. That lead is the
+ * learned spread, from the first send to the last lamp lit.
+ *
+ * Every volley is measured (sent, answered, spread, transport busy or not), and lastVolley shows it on screen. The
+ * first run on the car shows which of the three cases this car is.
+ *
+ * Replies cannot be matched to requests: every positive reply is the same 6E D5 42. So a volley counts them. A
+ * refusal (7F 2E xx) cannot be pinned on one light either. "In turn" sends one light at a time, so a refusal there
+ * names the light, and that light is left out from then on (unsupported).
+ *
+ * Safety (kept from strobe.js, plus the volley's own):
+ *   - every lamp's time is at most MAX_ON_TICKS (4 s): the body controller ends it by itself;
+ *   - at most MAX_MS a press, then a rest at least as long (REST_MS at the least), and at most BUDGET_MS of running
+ *     in any BUDGET_WINDOW_MS;
+ *   - allowed(what) is asked before every beat (offroad setting, someone in the car, parked or "while driving"
+ *     allowed, the speed limit). Any "no" stops it;
+ *   - however it ends, every function used is switched off (time 0) and the session goes back to default (10 01).
+ *
+ *   const s = new Sequencer({ diag, log, allowed, now, sleep });   await s.find();   s.kind -> 'fn' | null
+ *   s.start({ lights: ['high', 'brake', ...], pattern: 'together' | 'hold' | 'turn', flashMs, rate })   s.stop()
+ *   s.running -> 'together' | 'hold' | 'turn' | null    s.note / s.noteType    s.lastVolley    s.on('change', fn)
+ */
+const EventEmitter = require('events');
+
+const BDC = 0x40;
+const FN = [0xD5, 0x42];
+// the body controller's light functions (TAB_LAMPEN_FUNKTION, the same numbers in BDC, BDC_G11 and BDC_G05)
+const F = { high: 0x05, indL: 0x06, indR: 0x07, fog: 0x08, cornL: 0x09, cornR: 0x0A, brake: 0x0C, ess: 0x0D,
+    rearFog: 0x0E, reverse: 0x0F, parkL: 0x10, parkR: 0x11 };
+// the original light show's order, used by "In turn" and as the order of the buttons
+const ORDER = ['high', 'cornL', 'cornR', 'fog', 'indL', 'indR', 'parkL', 'parkR', 'brake', 'reverse', 'rearFog', 'ess'];
+const NAMES = { high: 'High beam', cornL: 'Cornering L', cornR: 'Cornering R', fog: 'Front fog', indL: 'Indicator L',
+    indR: 'Indicator R', parkL: 'Parking L', parkR: 'Parking R', brake: 'Brake', reverse: 'Reverse', rearFog: 'Rear fog',
+    ess: 'Brake flash' };
+
+const MAX_ON_TICKS = 400;        // 4 s: the most any one request lights a lamp
+const MIN_TICKS = 3;             // 30 ms
+const FLASH_MS = [100, 150, 250, 400];
+// dark between beats (together), or between lamps (in turn), by rate
+const DARK_MS = { fast: 80, normal: 250, slow: 600 };
+const HOLD_MS = 2000;            // hold: each refresh lights the lamps this long past the spread...
+const HOLD_OVERLAP_MS = 700;     // ...and the next refresh lands this long before they would go dark
+const REPLY_MS = 1500;           // a volley's replies: given up after this long with nothing sent or answered
+const RETRY_MS = 20;             // the retry worker's pause after a busy verdict
+const MAX_TRIES = 200;           // per request: 200 x 20 ms = 4 s of the transport refusing, then give up
+const MAX_MS = 30000;            // one press: at most this long
+const REST_MS = 10000;
+const BUDGET_MS = 120000;        // at most 2 min of running...
+const BUDGET_WINDOW_MS = 600000; // ...in any 10
+const LEARN = 0.5;               // weight of the newest volley when the spread shrinks (it grows at once)
+// before anything is learned for a number of lamps: assume one request per ~200 ms (what ambient_config measured on
+// cars), so the first beat already goes dark together even on a transport that passes one request at a time
+const FIRST_GUESS_MS = 200;
+const LEAD_MARGIN_MS = 30;       // on top of the learned spread (and 10 % of it): the transport's jitter
+
+const BUSY = /TEMPORARILY_NOT_ACCEPTED|BUSY/i;
+const ACCEPTED = (v) => v === 'NO_ERROR' || v === 'REQUEST_PENDING' || v === '0' || v === '1';
+const hex = (b) => (b || []).map((x) => (x < 16 ? '0' : '') + x.toString(16).toUpperCase()).join(' ');
+const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+
+class Sequencer extends EventEmitter {
+    constructor(o) {
+        super();
+        this.diag = o.diag; this.log = o.log;
+        this.allowed = o.allowed || (() => 'not set up');     // allowed(pattern): null = may run, else why not
+        this.now = o.now || Date.now;
+        this.sleep = o.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+        this.kind = null;
+        this.running = null; this.note = null; this.noteType = 'dim'; this._stop = false;
+        this.unsupported = {};       // function name -> NRC, found by "In turn"
+        // learned per number of lamps in a volley: { spread: first send to the last lamp lit (ms), rel: the k-th
+        // request's lag behind the quickest (a queued transport) }
+        this.learned = {};
+        this.busyTransport = null;   // learned: the transport turned parallel requests away (true) or not (false)
+        this.lastVolley = null;      // { n, answered, spreadMs, busy, tries, ms }
+        this.runs = []; this.restUntil = 0;
+    }
+
+    _say(note, type) { this.note = note; this.noteType = type || 'dim'; this.emit('change'); }
+
+    async _ask(sid, data, timeoutMs) {
+        try {
+            const did = sid === 0x10 || sid === 0x3E ? null : data.slice(0, 2);
+            const ok = (u) => (u[0] === sid + 0x40 && (!did || did.every((b, i) => u[i + 1] === b))) || (u[0] === 0x7F && u[1] === sid);
+            return await this.diag.physical(BDC, sid, data, timeoutMs || 1500, ok, { retryBaseMs: 20, maxRetries: 6 });
+        } catch (e) { this.failed = String(e && e.message || e); return null; }
+    }
+
+    /** Whether the body controller has its light functions (a read only). */
+    async find() {
+        if (this.diag.available === false && typeof this.diag.on === 'function') {
+            await new Promise((resolve) => {
+                const done = () => { clearTimeout(tm); this.diag.removeListener('available', onA); resolve(); };
+                const onA = (a) => { if (a) done(); };
+                const tm = setTimeout(done, 20000);
+                this.diag.on('available', onA);
+            });
+        }
+        for (let i = 0; i < 12; i++) {
+            this.failed = null;
+            const r = await this._ask(0x22, FN, 4000);
+            if (r && r[0] === 0x62) {
+                this.kind = 'fn';
+                this.log.info('sequencer: body controller light functions (22 D542 ' + hex(r.slice(3, 9)) + ')');
+                this.emit('change');
+                return 'fn';
+            }
+            if (r || !this.failed) break;           // an answer that is a refusal, or none at all: not this car
+            await this.sleep(500);                  // the transport not up yet (busy at the head unit's start)
+        }
+        this.kind = null;
+        this.log.info('sequencer: no light functions on the body controller');
+        this.emit('change');
+        return null;
+    }
+
+    /** A request for one function, sent once: the transport's verdict, and when it was sent. */
+    async _send(name, ticks) {
+        const at = this.now();
+        let verdict;
+        try {
+            verdict = await this.diag.send(BDC, 0x2E, FN.concat([0x00, F[name], (ticks >> 8) & 0xFF, ticks & 0xFF]), { maxRetries: 0, callTimeoutMs: 3000 });
+        } catch (e) { verdict = 'ERROR ' + (e && e.message || e); }
+        return { at, verdict: String(verdict) };
+    }
+
+    /**
+     * One volley: every name's request at once, each lit until endAt (null: off, time 0). Busy verdicts go to one
+     * retry worker, which recomputes the on-time left at each try. Resolves once every request is answered (or
+     * after REPLY_MS with nothing sent or answered) with { ok, refused, answered, busy, busyNrc, endAt }.
+     */
+    async _volley(names, endAt, minTicks) {
+        const t0 = this.now(), n = names.length;
+        // our own high beam: the flasher lever's signal may show it, and it must not count as a pull (ownHigh)
+        if (endAt !== null && names.indexOf('high') >= 0) this.highWindow = [t0 - 50, endAt + 400];
+        const replies = [];
+        let refused = null, busyNrc = 0, sent = 0, waiting = null, lastActivity = t0;
+        const settled = () => replies.length + busyNrc + (refused ? 1 : 0) >= sent;
+        const onFrame = (f) => {
+            if (f.ecu !== BDC) return;
+            const u = f.uds || [];
+            if (u[0] === 0x7F && u[1] === 0x2E && u[2] === 0x78) { lastActivity = this.now(); return; }   // pending: still to come
+            if (u[0] === 0x6E && u[1] === FN[0] && u[2] === FN[1]) replies.push(this.now());
+            else if (u[0] === 0x7F && u[1] === 0x2E) { if (u[2] === 0x21) busyNrc++; else refused = 'NRC ' + hex([u[2]]); } else return;
+            lastActivity = this.now();
+            if (waiting && settled()) waiting();
+        };
+        this.diag.on('frame', onFrame);
+        const sends = new Array(n);
+        const rel = (this.learned[n] && this.learned[n].rel) || [];
+        const ticksFor = (k, at) => {
+            if (endAt === null) return 0;
+            const lag = this.busyTransport ? 0 : (rel[k] || 0);
+            return clamp(Math.ceil((endAt - at - lag) / 10), minTicks, MAX_ON_TICKS);
+        };
+        try {
+            // all at once, in the selection's order (queued transports keep it, and rel_k follows it)
+            const first = await Promise.all(names.map((name, k) => this._send(name, ticksFor(k, this.now()))));
+            const retry = [];
+            first.forEach((r, k) => {
+                if (ACCEPTED(r.verdict)) { sends[k] = { at: r.at, tries: 1 }; sent++; }
+                else if (BUSY.test(r.verdict)) retry.push(k);
+                else refused = refused || 'transport: ' + r.verdict;
+            });
+            // the ones the transport turned away: one worker, each as soon as it is taken, with the time left
+            for (const k of retry) {
+                if (refused) break;
+                for (let tries = 2; ; tries++) {
+                    const r = await this._send(names[k], ticksFor(k, this.now()));
+                    if (ACCEPTED(r.verdict)) { sends[k] = { at: r.at, tries }; sent++; break; }
+                    if (!BUSY.test(r.verdict)) { refused = 'transport: ' + r.verdict; break; }
+                    if (tries >= MAX_TRIES) { refused = 'transport busy for ' + Math.round(MAX_TRIES * RETRY_MS / 1000) + ' s'; break; }
+                    await this.sleep(RETRY_MS);
+                }
+            }
+            // every reply, however long a queued transport takes to pass them all; given up only after REPLY_MS
+            // with nothing new (so a late reply is not counted in the next volley)
+            lastActivity = Math.max(lastActivity, this.now());
+            while (!settled()) {
+                const idle = this.now() - lastActivity;
+                if (idle >= REPLY_MS) break;
+                await Promise.race([new Promise((r) => { waiting = r; }), this.sleep(REPLY_MS - idle)]);
+                waiting = null;
+            }
+        } finally {
+            this.diag.removeListener('frame', onFrame);
+        }
+        const accepted = sends.filter(Boolean);
+        const busy = accepted.some((s) => s.tries > 1);
+        const ms = this.now() - t0;
+        const lastLit = replies.length ? Math.max.apply(null, replies) - t0 : null;
+        // the switch-off volley is not a beat: it keeps the last beat's numbers on screen
+        if (endAt !== null) this.lastVolley = { n, answered: replies.length, busy, tries: accepted.reduce((a, s) => a + s.tries, 0), spreadMs: lastLit, ms };
+        // only a clean volley of several lamps says anything about lighting them together
+        if (endAt !== null && n > 1 && !refused && replies.length === n && accepted.length === n) this._learn(t0, sends, replies, busy);
+        return { ok: !refused && replies.length === n, refused, answered: replies.length, busy, busyNrc, endAt };
+    }
+
+    /** What a clean volley says about the transport: busy or not, the lag per position, the spread. */
+    _learn(t0, sends, replies, busy) {
+        const mix = (old, v) => (old === undefined || old === null ? v : old * (1 - LEARN) + v * LEARN);
+        const n = sends.length, L = this.learned[n] || (this.learned[n] = { spread: null, rel: [] });
+        this.busyTransport = busy;
+        let spread;
+        if (busy) {
+            // each lamp lit when the transport took it: the last take is the spread
+            spread = Math.max.apply(null, sends.map((s) => s.at)) - t0;
+        } else {
+            // all taken at once; replies come back in order: the k-th reply's lag behind the quickest is rel_k
+            const back = replies.slice().sort((a, b) => a - b);
+            const lat = back.map((r, k) => r - sends[k].at), quickest = Math.min.apply(null, lat);
+            lat.forEach((l, k) => { L.rel[k] = mix(L.rel[k], l - quickest); });
+            spread = Math.max.apply(null, sends.map((s, k) => s.at - t0 + L.rel[k]));
+        }
+        spread = Math.max(0, spread);
+        // a longer spread is taken at once (too short a lead cuts the last lamps' flash and they go dark late); a
+        // shorter one is eased into
+        L.spread = L.spread === null || spread > L.spread ? spread : mix(L.spread, spread);
+    }
+
+    /** How far ahead of a volley its shared end goes: the spread learned for n lamps, or a first guess. */
+    lead(n) {
+        const L = this.learned[n];
+        if (!L || L.spread === null) return n > 1 ? (n - 1) * FIRST_GUESS_MS + LEAD_MARGIN_MS : 0;
+        return L.spread * 1.1 + LEAD_MARGIN_MS;
+    }
+
+    _rest(t0) {
+        const t1 = this.now();
+        this.restUntil = t1 + Math.max(REST_MS, t1 - t0);
+        this.runs = this.runs.filter((r) => r[1] > t1 - BUDGET_WINDOW_MS).concat([[t0, t1]]);
+    }
+
+    _ranLately() {
+        const from = this.now() - BUDGET_WINDOW_MS;
+        return this.runs.reduce((n, r) => n + Math.max(0, r[1] - Math.max(r[0], from)), 0);
+    }
+
+    /** Why the lamps must rest now, or null. */
+    resting() {
+        if (this.restUntil && this.now() < this.restUntil) return 'the lights rest ' + Math.ceil((this.restUntil - this.now()) / 1000) + ' s more';
+        if (this._ranLately() >= BUDGET_MS) return 'the lights ran ' + BUDGET_MS / 60000 + ' min in the last ' + BUDGET_WINDOW_MS / 60000 + ' min; rest a few minutes';
+        return null;
+    }
+
+    /** The lights that may be asked for: the selection, in the original order, without any found unsupported. */
+    usable(lights) {
+        return ORDER.filter((k) => (lights || []).indexOf(k) >= 0 && !this.unsupported[k]);
+    }
+
+    start(o) { return this._start(o || {}).catch((e) => { this.running = null; this._say('Stopped: ' + (e && e.message || e), 'warn'); }); }
+
+    async _start(o) {
+        if (this.running) return;
+        const pattern = o.pattern === 'hold' || o.pattern === 'turn' ? o.pattern : 'together';
+        const names = this.usable(o.lights);
+        const why = !this.kind ? 'no light functions found on the body controller'
+            : !names.length ? 'no lights selected' : this.resting() || this.allowed(pattern);
+        if (why) { this._say('Not started: ' + why, 'warn'); return; }
+        const flashMs = FLASH_MS.indexOf(+o.flashMs) >= 0 ? +o.flashMs : 150;
+        const dark = DARK_MS[o.rate] !== undefined ? DARK_MS[o.rate] : DARK_MS.normal;
+        this.running = pattern; this._stop = false;
+        this._woken = new Promise((r) => { this._wake = r; });
+        this._say(pattern === 'hold' ? 'Holding on...' : 'Starting...');
+        const t0 = this.now(), used = {};
+        let beats = 0, end = null;
+        try {
+            const s = await this._ask(0x10, [0x03]);
+            if (!s || s[0] !== 0x50) { end = ['The body controller refused the diagnostic session', 'warn']; return; }
+            const stopWhy = () => {
+                if (this._stop) return ['Stopped', 'dim'];
+                const no = this.allowed(pattern);
+                if (no) return ['Stopped: ' + no, 'warn'];
+                if (this.now() - t0 > MAX_MS) return ['Done (' + MAX_MS / 1000 + ' s a press)', 'dim'];
+                return null;
+            };
+            const label = { together: 'All together', hold: 'All on', turn: 'In turn' }[pattern];
+            while (!(end = stopWhy())) {
+                if (pattern === 'turn') {
+                    // the original sequencer: one light at a time (one-light volleys), so a refusal names the light
+                    for (const name of names.filter((k) => !this.unsupported[k])) {
+                        if ((end = stopWhy())) break;
+                        const v = await this._volley([name], this.now() + flashMs, Math.ceil(flashMs / 10));
+                        used[name] = true;
+                        if (v.refused && /NRC (12|31)/.test(v.refused)) {
+                            this.unsupported[name] = v.refused;
+                            this.log.info('sequencer: ' + NAMES[name] + ' refused (' + v.refused + '): left out');
+                            this._say(NAMES[name] + ' is not on this car (' + v.refused + '): left out', 'warn');
+                            continue;
+                        }
+                        if (v.refused) { end = ['Stopped: refused (' + v.refused + ')', 'warn']; break; }
+                        if (!v.answered) { end = ['Stopped: the body controller did not answer', 'warn']; break; }
+                        beats++;
+                        if (beats === 1) this._say(label + ' on');
+                        // the next light only once this one is dark (and the gap after it)
+                        const left = v.endAt - this.now() + dark;
+                        if (left > 0) await this._pause(left);
+                    }
+                    if (!names.some((k) => !this.unsupported[k])) end = end || ['Stopped: none of the lights selected is on this car', 'warn'];
+                    if (end) break;
+                    continue;
+                }
+                const live = names.filter((k) => !this.unsupported[k]);
+                const at = this.now();
+                const lit = pattern === 'hold' ? HOLD_MS : flashMs;
+                const lead = this.lead(live.length);
+                const endAt = at + lead + lit;
+                let v = await this._volley(live, endAt, pattern === 'hold' ? MIN_TICKS : Math.ceil(flashMs / 10));
+                live.forEach((k) => { used[k] = true; });
+                // the body controller said busy to some: they cannot be told apart, so the volley goes again with the
+                // time left (a lamp already lit just keeps the same end)
+                if (!v.refused && v.busyNrc && endAt - this.now() > 30) v = await this._volley(live, endAt, MIN_TICKS);
+                if (v.refused) { end = ['Stopped: refused (' + v.refused + ')' + (live.length > 1 ? ' - run In turn once to find which light' : ''), 'warn']; break; }
+                if (!v.answered) { end = ['Stopped: the body controller did not answer', 'warn']; break; }
+                beats++;
+                if (beats === 1) this._say(label + ' on · ' + live.length + ' lights');
+                if (pattern === 'hold') {
+                    // the next refresh before they go dark, the lead and an overlap ahead of it
+                    const next = endAt - this.lead(live.length) - HOLD_OVERLAP_MS - this.now();
+                    if (next > 0) await this._pause(next);
+                } else {
+                    // dark together, then the next beat
+                    const left = endAt - this.now() + dark;
+                    if (left > 0) await this._pause(left);
+                }
+            }
+        } finally {
+            // every function used switched off at once (time 0), then the default session
+            const names2 = Object.keys(used);
+            if (names2.length) await this._volley(names2, null, 0).catch(() => null);
+            await this._ask(0x10, [0x01]);
+            this.running = null;
+            if (beats > 0) this._rest(t0);
+            const msg = end || ['Stopped', 'dim'];
+            this.log.info('sequencer: ' + msg[0] + ' after ' + beats + ' beats (' + pattern + ')');
+            this._say(msg[0], msg[1]);
+        }
+    }
+
+    /** Whether the high beam at time t may be this app's own flash, not the driver's lever. */
+    ownHigh(t) { return !!(this.running && this.highWindow && t >= this.highWindow[0] && t <= this.highWindow[1]); }
+
+    /** A wait between beats that Stop ends at once. */
+    _pause(ms) { return Promise.race([this.sleep(ms), this._woken]); }
+
+    stop() { this._stop = true; if (this._wake) this._wake(); }
+}
+
+module.exports = { Sequencer, F, ORDER, NAMES, FLASH_MS, DARK_MS, MAX_ON_TICKS, MAX_MS, HOLD_MS, REST_MS };

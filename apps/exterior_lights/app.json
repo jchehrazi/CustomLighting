@@ -1,0 +1,103 @@
+{
+  "id": "exterior_lights",
+  "title": "Exterior lights",
+  "description": "The light-show sequencer for the outside lights only, with every selected light triggered at the same time: flashed together, held on together, or in turn. Offroad and private property only.",
+  "version": "0.1.0",
+  "vendor": "custom",
+  "loggingId": "EXLT",
+  "iconGlyph": "EX",
+  "mguHmi": ["ID7"],
+  "mguNeeds": ["renderer"],
+  "signals": {
+    "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
+      "_instances": "SystemFunctionsInternalTasuInst1",
+      "_methods": [
+        "sendTasuRequest"
+      ],
+      "_broadcasts": [
+        "sendTasuResponse"
+      ]
+    },
+    "de.bmw.infotainment.vehicle.Vehicle2": {
+      "statusCarSpeed2": "rs",
+      "statusLightStatus": "rs"
+    },
+    "de.bmw.infrastructure.VehicleCondition": {
+      "_optional": "the car locked and left: stops the lights (without it, only the other checks apply)",
+      "VehicleCondition": "s",
+      "vehicleConditionNoCrc": "s"
+    }
+  },
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "canvas",
+      "title": "Exterior lights",
+      "buttons": [
+        [
+          "BTN_SETTINGS",
+          "Settings"
+        ]
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "key": "offroad",
+      "label": "Offroad mode: exterior light control (offroad and private property only)",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "whileDriving",
+      "label": "Allow while driving (offroad only)",
+      "type": "bool",
+      "default": false,
+      "when": { "offroad": true }
+    },
+    {
+      "key": "maxSpeed",
+      "label": "Speed limit while driving",
+      "type": "choice",
+      "default": "48",
+      "options": [
+        ["24", "15 mph"],
+        ["48", "30 mph"],
+        ["80", "50 mph"],
+        ["0", "No limit"]
+      ],
+      "when": { "offroad": true, "whileDriving": true }
+    },
+    {
+      "key": "lever",
+      "label": "Start and stop with three quick pulls of the flasher lever",
+      "type": "bool",
+      "default": false,
+      "when": { "offroad": true }
+    },
+    {
+      "key": "pattern",
+      "label": "Pattern",
+      "type": "choice",
+      "default": "together",
+      "hidden": true,
+      "options": [["together", "All together"], ["hold", "Hold on"], ["turn", "In turn"]]
+    },
+    {
+      "key": "flashMs",
+      "label": "Flash length",
+      "type": "choice",
+      "default": "150",
+      "hidden": true,
+      "options": [["100", "100 ms"], ["150", "150 ms"], ["250", "250 ms"], ["400", "400 ms"]]
+    },
+    {
+      "key": "rate",
+      "label": "Speed",
+      "type": "choice",
+      "default": "normal",
+      "hidden": true,
+      "options": [["fast", "Fast"], ["normal", "Normal"], ["slow", "Slow"]]
+    }
+  ]
+}
