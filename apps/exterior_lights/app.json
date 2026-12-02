@@ -1,13 +1,17 @@
 {
   "id": "exterior_lights",
   "title": "Exterior lights",
-  "description": "The light-show sequencer for the outside lights only, with every selected light triggered at the same time: flashed together, held on together, or in turn. Offroad and private property only.",
-  "version": "0.4.0",
+  "description": "ambient_config's Sequencer for the outside lights only: your own light animations (six sequences of 16 beats, nine effects), each beat's lights triggered at the same time, plus every selected light flashed together, held on, or in turn. Offroad and private property only.",
+  "version": "0.5.0",
   "vendor": "custom",
   "loggingId": "EXLT",
   "iconGlyph": "EX",
-  "mguHmi": ["ID7"],
-  "mguNeeds": ["renderer"],
+  "mguHmi": [
+    "ID7"
+  ],
+  "mguNeeds": [
+    "renderer"
+  ],
   "signals": {
     "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
       "_instances": "SystemFunctionsInternalTasuInst1",
@@ -58,7 +62,9 @@
       "label": "Allow while driving (offroad only)",
       "type": "bool",
       "default": false,
-      "when": { "offroad": true }
+      "when": {
+        "offroad": true
+      }
     },
     {
       "key": "maxSpeed",
@@ -66,31 +72,83 @@
       "type": "choice",
       "default": "48",
       "options": [
-        ["24", "15 mph"],
-        ["48", "30 mph"],
-        ["80", "50 mph"],
-        ["0", "No limit"]
+        [
+          "24",
+          "15 mph"
+        ],
+        [
+          "48",
+          "30 mph"
+        ],
+        [
+          "80",
+          "50 mph"
+        ],
+        [
+          "0",
+          "No limit"
+        ]
       ],
-      "when": { "offroad": true, "whileDriving": true }
+      "when": {
+        "offroad": true,
+        "whileDriving": true
+      }
     },
     {
       "key": "indEvery",
-      "label": "Turn signals: at most one flash every",
+      "label": "Turn signals, each side: at most one flash every",
       "type": "choice",
       "default": "700",
       "options": [
-        ["500", "0.5 s"],
-        ["700", "0.7 s (about the car's own pace)"],
-        ["1000", "1 s"]
+        [
+          "0",
+          "None (as drawn)"
+        ],
+        [
+          "500",
+          "0.5 s"
+        ],
+        [
+          "700",
+          "0.7 s (about the car's own pace)"
+        ],
+        [
+          "1000",
+          "1 s"
+        ]
       ],
-      "when": { "offroad": true }
+      "when": {
+        "offroad": true
+      }
     },
     {
       "key": "lever",
       "label": "Start and stop with three quick pulls of the flasher lever",
       "type": "bool",
       "default": false,
-      "when": { "offroad": true }
+      "when": {
+        "offroad": true
+      }
+    },
+    {
+      "key": "leverStarts",
+      "label": "The flasher lever starts",
+      "type": "choice",
+      "default": "lights",
+      "options": [
+        [
+          "lights",
+          "The Lights tab as set"
+        ],
+        [
+          "sequence",
+          "The Sequencer's sequence"
+        ]
+      ],
+      "when": {
+        "offroad": true,
+        "lever": true
+      }
     },
     {
       "key": "pattern",
@@ -98,7 +156,20 @@
       "type": "choice",
       "default": "together",
       "hidden": true,
-      "options": [["together", "All together"], ["hold", "Hold on"], ["turn", "In turn"]]
+      "options": [
+        [
+          "together",
+          "All together"
+        ],
+        [
+          "hold",
+          "Hold on"
+        ],
+        [
+          "turn",
+          "In turn"
+        ]
+      ]
     },
     {
       "key": "flashMs",
@@ -106,7 +177,24 @@
       "type": "choice",
       "default": "150",
       "hidden": true,
-      "options": [["100", "100 ms"], ["150", "150 ms"], ["250", "250 ms"], ["400", "400 ms"]]
+      "options": [
+        [
+          "100",
+          "100 ms"
+        ],
+        [
+          "150",
+          "150 ms"
+        ],
+        [
+          "250",
+          "250 ms"
+        ],
+        [
+          "400",
+          "400 ms"
+        ]
+      ]
     },
     {
       "key": "rate",
@@ -114,7 +202,53 @@
       "type": "choice",
       "default": "normal",
       "hidden": true,
-      "options": [["fast", "Fast"], ["normal", "Normal"], ["slow", "Slow"]]
+      "options": [
+        [
+          "fast",
+          "Fast"
+        ],
+        [
+          "normal",
+          "Normal"
+        ],
+        [
+          "slow",
+          "Slow"
+        ]
+      ]
+    },
+    {
+      "key": "seqSlot",
+      "label": "Sequence",
+      "type": "choice",
+      "default": "0",
+      "hidden": true,
+      "options": [
+        [
+          "0",
+          "1"
+        ],
+        [
+          "1",
+          "2"
+        ],
+        [
+          "2",
+          "3"
+        ],
+        [
+          "3",
+          "4"
+        ],
+        [
+          "4",
+          "5"
+        ],
+        [
+          "5",
+          "6"
+        ]
+      ]
     }
   ]
 }

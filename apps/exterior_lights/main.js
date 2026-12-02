@@ -1,17 +1,18 @@
 'use strict';
 /**
- * Exterior lights - the light-show sequencer from ambient_config, outside lights only, with every selected light
- * triggered at the same time. Offroad and private property only.
+ * Exterior lights - ambient_config's Sequencer (your own light animations) and the outside lights all at once,
+ * outside lights only. Offroad and private property only.
  *
  * Nothing of the interior or ambient lighting is here. The lamps are the car's own light functions, switched by the
  * body controller for a set time each (sequencer.js), so a lamp can never stay lit after the app stops.
  *
- * One page:
- *   Lights      a toggle for each outside light function: high beam, cornering L / R, front fog, indicators L / R,
- *               parking L / R, brake, reverse, rear fog, brake flash. All / None.
- *   Sequencer   All together (every selected light in one volley per beat: lit together, dark together),
- *               Hold on (all lit together and kept lit), In turn (the original one-by-one sequence);
- *               flash length, speed, Start / Stop, the flasher-lever start, and the checks that let it run.
+ * Two tabs:
+ *   Sequencer   ambient_config 2.8's Sequencer (seqview.js, presets.js): six sequences of 16 beats, a grid of the
+ *               lights x beats (tap a cell), nine effects to fill a slot, the beat length, the car from above
+ *               playing it, Play / Stop. Each beat's lights go out in one volley here: lit together, dark together.
+ *   Lights      a toggle for each outside light function, and All together (every selected light in one volley per
+ *               beat), Hold on (all lit and kept lit), In turn (the original one-by-one light show); flash length,
+ *               speed, Start / Stop, the flasher lever, and the checks that let it run.
  *
  * Like ambient_config's strobe it may run while driving, but only with "Allow while driving" on in the settings,
  * and only up to the speed limit chosen there. It needs Offroad mode on and someone in the car. With a light of the
@@ -29,8 +30,11 @@ const Parked = require('./kit/parked');
 const { Sequencer, ORDER, NAMES, FLASH_MS, IND, IND_EVERY_MS, IND_EVERY_DEFAULT } = require('./sequencer');
 const Gate = require('./gate');
 const { LeverControl } = require('./levercontrol');
+const Presets = require('./presets');
+const { drawSequencer } = require('./seqview');
 
 const W = 1600, H = 520;
+const TABS = ['Sequencer', 'Lights'];
 const PATTERNS = [['together', 'All together'], ['hold', 'Hold on'], ['turn', 'In turn']];
 const RATES = [['fast', 'Fast'], ['normal', 'Normal'], ['slow', 'Slow']];
 const OK_GREEN = '#2fd27a';
@@ -121,8 +125,19 @@ mgu.run({
 
         // the flasher lever (levercontrol.js): three quick pulls start the page as set, three more stop any run,
         // however it was started. The signal is read 10 times a second (a quick pull is shorter than a slower read).
+        // the Sequencer's sequences (presets.json in the data folder; a slot never saved holds its starting sequence)
+        const presetsFile = ctx.dataDir ? path.join(ctx.dataDir, 'presets.json') : null;
+        const presets = presetsFile ? Presets.load(presetsFile) : Presets.DEFAULTS.map((d) => Presets.clean(null, d));
+        let slot = Math.max(0, Math.min(Presets.SLOTS - 1, +settings.get('seqSlot') || 0));
+        const savePresets = () => { if (presetsFile && !Presets.save(presetsFile, presets)) log.warn('sequencer: presets not saved'); };
+        // a run plays a copy: a cell switched while it plays cannot add a headlight light to a run without a time limit
+        const playSlot = () => {
+            const p = presets[slot];
+            return seq.play(p.beats.map((b) => b.slice()), { beatMs: p.beatMs, indEveryMs: options(settings).indEveryMs });
+        };
         const leverCtl = new LeverControl({
-            seq, log, enabled: () => settings.get('lever') === true, blocked: () => Gate.why(checks()), options: () => options(settings),
+            seq, log, enabled: () => settings.get('lever') === true, blocked: () => Gate.why(checks()),
+            start: () => (settings.get('leverStarts') === 'sequence' ? playSlot() : seq.start(options(settings))),
         });
         let leverWatch = null;
         const watchLever = () => {
@@ -181,8 +196,8 @@ mgu.run({
             }
         }
 
-        function drawSequencer(cv, t) {
-            G.panel(cv, t, 776, 44, 800, 468, 'Sequencer');
+        function drawPatterns(cv, t) {
+            G.panel(cv, t, 776, 44, 800, 468, 'All lights');
             const kindText = settings.get('offroad') !== true ? 'Switch Offroad mode on in the settings first.'
                 : seq.kind ? 'Lamps: body controller light functions'
                 : finding ? 'Looking for the body controller\'s light functions...' : 'No light functions found on the body controller.';
@@ -229,28 +244,58 @@ mgu.run({
             cv.text(sel + (sel === 1 ? ' light selected' : ' lights selected') + ' · '
                 + (limitedSel ? 'headlights: at most 30 s, then a rest' : 'no time limit'), 796, 474, 18, t.dim);
             // the lever stops any run without the high beam; with it, our own flashes hide the pulls (levercontrol.js)
+            const target = settings.get('leverStarts') === 'sequence' ? 'the sequence' : 'this';
             if (lv) cv.text(seq.usable(o.lights).indexOf('high') >= 0
-                ? 'Lever: three quick pulls start it. With the high beam in it, stop it here.'
-                : 'Lever: three quick pulls start it, three more stop it.', 796, 500, 16, t.dim);
+                ? 'Lever: three quick pulls start ' + target + '. With the high beam in it, stop it here.'
+                : 'Lever: three quick pulls start ' + target + ', three more stop it.', 796, 500, 16, t.dim);
         }
 
-        let rendering = false;
+        /*
+         * The Sequencer tab (seqview.js): the slot's grid, its effects and beat length, the car playing it. Play runs
+         * it on the car, round and round until stopped (30 s a press with a headlight light in it).
+         */
+        const T0 = Date.now();
+        function drawSeqTab(cv, t) {
+            const p = presets[slot], playing = seq.running === 'sequence';
+            const beat = playing ? seq.beat : Math.floor((Date.now() - T0) / p.beatMs) % Presets.BEATS;
+            const limited = seq.limited([].concat.apply([], p.beats));
+            const rest = limited && !seq.running ? seq.resting() : null, no = Gate.why(checks());
+            const blocked = settings.get('offroad') !== true ? 'Switch Offroad mode on in the settings first.'
+                : !seq.kind ? (finding ? 'Looking for the body controller\'s light functions...' : 'No light functions found on the body controller.')
+                : seq.running && !playing ? 'The Lights tab\'s run is on: stop it first.'
+                : no ? 'Not now: ' + no : rest ? 'Resting: ' + rest : null;
+            const E = Presets.EFFECTS;
+            drawSequencer(cv, t, {
+                presets, slot, preset: p, beat, playing, lit: Presets.lit(p, beat), blocked, note: seq.note, noteType: seq.noteType,
+                hint: limited ? 'Headlight lights in it: 30 s at most a press.' : 'No headlight lights in it: no time limit.',
+                pick: (i) => { if (playing) return null; slot = i; settings.set('seqSlot', String(i)); return redraw(); },
+                toggle: (b, fn) => { Presets.toggle(p, b, fn); savePresets(); return redraw(); },
+                play: () => { playSlot(); return redraw(); },
+                stop: () => { seq.stop(); return redraw(); },
+                effectName: (E.find((e) => e[1] === p.name) || [])[1],
+                effect: () => { const k = E.findIndex((e) => e[1] === p.name); Presets.fill(p, E[(k + 1) % E.length][0]); savePresets(); return redraw(); },
+                beatLen: () => { const v = [200, 250, 300, 400, 500]; p.beatMs = v[(v.indexOf(p.beatMs) + 1) % v.length]; savePresets(); return redraw(); },
+            });
+        }
+
+        let rendering = false, page = 0;
         async function render() {
             if (rendering) return;
             rendering = true;
             try {
                 const t = ctx.theme(), cv = ctx.canvas(W, H).clear(t.bg);
-                drawLights(cv, t);
-                drawSequencer(cv, t);
-                G.frame(cv, t, ['Exterior lights'], 0, []);
+                if (page === 0) drawSeqTab(cv, t);
+                else { drawLights(cv, t); drawPatterns(cv, t); }
+                G.frame(cv, t, TABS, page, []);
                 await ui.image('MAIN_GFX', cv);
             } finally { rendering = false; }
         }
 
-        ctx.onTab(() => redraw());
-        // the checks follow the car (speed, someone in it) and the sequencer's notes change mid-run, so the page is
-        // drawn a few times a second while it is on screen (the loop only ticks then)
-        ctx.loop('MAIN', 4, () => render());
+        ctx.onTab((i) => { page = i === 1 ? 1 : 0; return redraw(); });
+        // the checks follow the car (speed, someone in it), the sequencer's notes change mid-run and the Sequencer's
+        // car steps through the beats, so the page is drawn 8 times a second while it is on screen (the loop only
+        // ticks then)
+        ctx.loop('MAIN', 8, () => render());
         render().then(() => log.info('first frame done')).catch((e) => log.warn('first render: ' + e));
     },
 });

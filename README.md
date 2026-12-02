@@ -1,11 +1,33 @@
-# Exterior lights: an all-at-once light sequencer for the BMW MGU (iDrive 7)
+# Exterior lights: a light sequencer for the BMW MGU (iDrive 7), every light in a beat at once
 
 > **Offroad and private property only.** Flashing a car's outside lights on a public road is illegal and
 > dangerous to other drivers. Every part of this app is off until you switch Offroad mode on.
 
-An app for the MGU Store. It takes the exterior-light half of
-[ambient_config](https://github.com/cauliflowermossgrape/idrive7-apps)'s strobe and light show, the "sequencer",
-and drops the interior and ambient lighting. Every light you select is triggered **at the same time**.
+An app for the MGU Store. It takes the exterior-light side of
+[ambient_config](https://github.com/cauliflowermossgrape/idrive7-apps) and drops the interior and ambient
+lighting. Every light in a beat is triggered **at the same time**.
+
+It has two tabs.
+
+**Sequencer**: ambient_config 2.8's Sequencer tab, your own light animations (from Exterior Lights by Paget96,
+PR #254):
+
+- **Six sequences of 16 beats.** Each is saved in the app's data folder; a slot you never changed keeps its
+  starting sequence (Welcome, Left right, Pulse, Rear only, Wave, Hazard style).
+- **The grid.** A row for each light (high beam, cornering L / R, front fog, indicators L / R, parking L / R, brake,
+  reverse, rear fog) and a column for each beat. Tap a cell to switch that light in that beat. Changes save
+  themselves.
+- **Effects.** The Effect button fills the slot with one of nine: Wig-Wag, Dual Flash, Chase, Knight Rider,
+  Front-Rear Wave, All Flash, Alternating, Heartbeat, Sparkle. Tap again for the next one.
+- **Beat length:** 200, 250, 300, 400 or 500 ms.
+- **The car from above** shows the sequence beat by beat, and follows the car while it plays.
+- **Play / Stop.** Unlike ambient_config, which sends a beat's lights one request after another, each beat's
+  lights go out in one volley: lit together for one flash (at most 150 ms, as in ambient_config) and dark
+  together. It plays round and round until you stop it. With a headlight light in it (high beam, cornering), it
+  stops after 30 s and rests, as every run does. A light the car doesn't have is found, left out, and the
+  sequence plays on.
+
+**Lights**: every selected light at once:
 
 - **Lights.** A toggle for each of the car's own outside light functions: high beam, cornering L / R, front fog,
   indicators L / R, parking L / R, brake, reverse, rear fog and brake flash. Also All and None.
@@ -18,14 +40,16 @@ and drops the interior and ambient lighting. Every light you select is triggered
 - **Turn signals: one short blink at a time, at their own pace.** While its light function is on, the body
   controller blinks a turn signal by itself, fast, for as long as it stays on. Held on, or given a long flash, it
   rapid-fires (seen on this car). So a turn signal is only ever sent as a single pulse of at most 150 ms, the
-  length the original light show used, and never more often than once every 0.7 s (settings: 0.5, 0.7 or 1 s).
-  This applies in every pattern. In All together, a beat the turn signals aren't due for goes without them; when
-  they're in, they go last, so their pulse ends with the beat. In Hold on, every other light stays on while the
-  turn signals blink at their pace. Left and right always go together. While a run is on, the app keeps a trace
+  length the original light show used. Each side is sent at most once every 0.7 s (settings: 0.5, 0.7 or 1 s,
+  or None to play a drawn sequence exactly as drawn). Each side has its own pace, so a left-right sequence keeps
+  its shape. This applies in every pattern and in the Sequencer. In All together, a beat the turn signals aren't
+  due for goes without them; when they're in, they go last, so their pulse ends with the beat. In Hold on, every
+  other light stays on while the turn signals blink at their pace. While a run is on, the app keeps a trace
   of the car's own turn-signal reports (including its normal or "defect" blink rate) beside each command, in
   `data/indicator_trace.json`, to check this on the car.
-- **Flasher lever.** Optionally (the Lever setting), three quick pulls start the sequence as the page is set. Three
-  more stop it, however it was started (screen or lever) and however long it has run. That includes a sequence
+- **Flasher lever.** Optionally (the Lever setting), three quick pulls start a run: the Lights tab as set, or the
+  Sequencer's chosen sequence (the "flasher lever starts" setting). Three more stop it, however it was started
+  (screen or lever) and however long it has run. That includes a sequence
   without headlight lights, which has no time limit. A single flash, or pulls too slow, don't count.
 
 ## Why ambient_config's light show was one-at-a-time, and what changed
@@ -92,6 +116,8 @@ apps/exterior_lights/
   main.js                the page, the offroad checks wired to the car's speed and state, the flasher lever
   sequencer.js           the lamps: volleys, timing learned per transport, the safety limits
   gate.js                when it may run (pure, tested)
+  presets.js             the six sequences, the effects, saving them (from ambient_config 2.8.7, unchanged)
+  seqview.js             the Sequencer tab's grid and car view (from ambient_config 2.8.7)
   lever.js               three quick pulls of the flasher lever (from ambient_config)
   levercontrol.js        the lever wired to the sequencer: start, stop (pure, tested)
   icon.png               the tile (tools/make_icon.js)

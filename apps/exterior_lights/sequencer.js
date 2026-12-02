@@ -64,7 +64,9 @@
  * goes without them.
  *
  *   s.start({ lights: ['high', 'brake', ...], pattern: 'together' | 'hold' | 'turn', flashMs, rate, indEveryMs })   s.stop()
- *   s.running -> 'together' | 'hold' | 'turn' | null    s.note / s.noteType    s.lastVolley    s.on('change', fn)
+ *   s.play(beats, { beatMs, indEveryMs })   a drawn sequence (the Sequencer tab): each beat's lights in one volley
+ *   s.running -> 'together' | 'hold' | 'turn' | 'sequence' | null    s.beat    s.note / s.noteType    s.lastVolley
+ *   s.on('change', fn)   s.on('beat', fn(i | null))
  */
 const EventEmitter = require('events');
 
@@ -81,11 +83,12 @@ const NAMES = { high: 'High beam', cornL: 'Cornering L', cornR: 'Cornering R', f
 // the lights in the headlight units: the only ones held to a time limit, a rest and a budget (their LED modules'
 // heat and the assembly's moving parts). Every other light runs for as long as it is asked to
 const HEADLIGHT = ['high', 'cornL', 'cornR'];
-// the turn signals: never commanded more often than once every IND_EVERY_MS (a choice in the settings), whatever
-// the pattern and speed, so they blink at a turn signal's pace instead of strobing. The other lights keep theirs.
-// Both sides always go in the same volley, so they stay in step with each other.
+// the turn signals: each side never commanded more often than once every IND_EVERY_MS (a choice in the settings;
+// 0: no minimum, as drawn), whatever the pattern and speed, so they blink at a turn signal's pace instead of
+// strobing. The other lights keep theirs. Each side has its own pace, so a drawn left-right sequence keeps its
+// shape; in the Lights page's patterns both sides go in the same volley and stay in step.
 const IND = ['indL', 'indR'];
-const IND_EVERY_MS = [500, 700, 1000];
+const IND_EVERY_MS = [0, 500, 700, 1000];
 const IND_EVERY_DEFAULT = 700;   // about the car's own turn-signal pace (~85 a minute)
 // ...and each command is one short pulse. Switched on for longer, the body controller blinks the turn signal by
 // itself at a fast rate for as long as it is on (seen on the owner's G20 with 0.3.0: a rapid-fire turn signal
@@ -94,6 +97,8 @@ const IND_EVERY_DEFAULT = 700;   // about the car's own turn-signal pace (~85 a 
 // and sent last in a volley, so on a transport that passes one request at a time its pulse still ends with the beat.
 const IND_PULSE_MS = 150;
 const IND_PULSE_TICKS = IND_PULSE_MS / 10;
+// a drawn sequence's beat: its lights lit together for this long at most (ambient_config's Sequencer: min(150, beat))
+const PLAY_FLASH_MS = 150;
 
 const MAX_ON_TICKS = 400;        // 4 s: the most any one request lights a lamp
 const MIN_TICKS = 3;             // 30 ms
@@ -131,6 +136,7 @@ class Sequencer extends EventEmitter {
         this.sleep = o.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
         this.kind = null;
         this.running = null; this.note = null; this.noteType = 'dim'; this._stop = false;
+        this.beat = null;            // a drawn sequence: the beat playing
         this.unsupported = {};       // function name -> NRC, found by "In turn"
         // learned per number of lamps in a volley: { spread: first send to the last lamp lit (ms), rel: the k-th
         // request's lag behind the quickest (a queued transport) }
@@ -138,12 +144,17 @@ class Sequencer extends EventEmitter {
         this.busyTransport = null;   // learned: the transport turned parallel requests away (true) or not (false)
         this.lastVolley = null;      // { n, answered, spreadMs, busy, tries, ms }
         this.runs = []; this.restUntil = 0;
-        this._indAt = null;          // when the turn signals were last commanded (kept across runs)
+        this._indAt = {};            // per side: when that turn signal was last commanded (kept across runs)
         this.onSend = o.onSend || null;   // onSend(name, ticks, at, verdict): every request sent, for a trace
     }
 
     /** How long until the turn signals may be commanded again (0: now). */
-    _indWait(every) { return this._indAt === null ? 0 : Math.max(0, this._indAt + every - this.now()); }
+    _indWait(every, names) {
+        return (names || IND).reduce((w, n) => (this._indAt[n] === undefined ? w : Math.max(w, this._indAt[n] + (every || 0) - this.now())), 0);
+    }
+
+    /** The turn signals in names commanded now (their pace counts from here until they are really sent). */
+    _indMark(names, t) { (names || IND).forEach((n) => { if (IND.indexOf(n) >= 0) this._indAt[n] = t === undefined ? this.now() : t; }); }
 
     _say(note, type) { this.note = note; this.noteType = type || 'dim'; this.emit('change'); }
 
@@ -192,7 +203,7 @@ class Sequencer extends EventEmitter {
         } catch (e) { verdict = 'ERROR ' + (e && e.message || e); }
         // the turn signals' pace counts from when they were really sent: on a transport that passes one request at a
         // time they go last in a volley, up to the whole volley after it started
-        if (ticks > 0 && IND.indexOf(name) >= 0 && ACCEPTED(String(verdict))) this._indAt = Math.max(this._indAt || 0, at);
+        if (ticks > 0 && IND.indexOf(name) >= 0 && ACCEPTED(String(verdict))) this._indAt[name] = Math.max(this._indAt[name] || 0, at);
         // what was asked of the lamps, for a trace (main.js keeps the turn signals' beside the car's own reports)
         if (this.onSend) { try { this.onSend(name, ticks, at, String(verdict)); } catch (e) { /* a trace never stops a run */ } }
         return { at, verdict: String(verdict) };
@@ -383,9 +394,9 @@ class Sequencer extends EventEmitter {
                         if ((end = stopWhy())) break;
                         // a turn signal waits for its pace (the left and right ones are one after the other here)
                         if (isInd(name)) {
-                            const w = this._indWait(indEvery);
+                            const w = this._indWait(indEvery, [name]);
                             if (w > 0) { await this._pause(w); if ((end = stopWhy())) break; }
-                            this._indAt = this.now();
+                            this._indMark([name]);
                         }
                         const v = await this._volley([name], this.now() + flashMs, Math.ceil(flashMs / 10));
                         used[name] = true;
@@ -426,7 +437,7 @@ class Sequencer extends EventEmitter {
                 };
                 // a turn-signal pulse on its own, when its pace allows
                 const pulse = async () => {
-                    this._indAt = this.now();
+                    this._indMark(blink);
                     return fire(blink, this.now() + IND_PULSE_MS, IND_PULSE_TICKS);
                 };
                 if (pattern === 'hold') {
@@ -438,7 +449,7 @@ class Sequencer extends EventEmitter {
                     const due = blink.length > 0 && this._indWait(indEvery) === 0;
                     const lamps = due ? steady.concat(blink) : steady;
                     if (lamps.length) {
-                        if (due) this._indAt = this.now();
+                        if (due) this._indMark(blink);
                         const lead = this.lead(lamps.length), endAt = this.now() + lead + HOLD_MS;
                         if (!(await fire(lamps, endAt, MIN_TICKS))) break;
                         if (steady.length) refreshAt = endAt - lead - HOLD_OVERLAP_MS;
@@ -456,7 +467,7 @@ class Sequencer extends EventEmitter {
                 const live = this._indWait(indEvery) === 0 ? steady.concat(blink) : steady;
                 if (!live.length) { await this._pause(this._indWait(indEvery)); continue; }   // only turn signals selected
                 const at = this.now();
-                if (live.some(isInd)) this._indAt = at;
+                if (live.some(isInd)) this._indMark(blink, at);
                 const endAt = at + this.lead(live.length) + flashMs;
                 if (!(await fire(live, endAt, Math.ceil(flashMs / 10)))) break;
                 // dark together, then the next beat
@@ -477,6 +488,101 @@ class Sequencer extends EventEmitter {
         }
     }
 
+    /**
+     * Play a drawn sequence (the Sequencer tab, presets.js): a beat every beatMs, each beat's lights in one volley,
+     * lit together for a flash of at most PLAY_FLASH_MS (ambient_config's Sequencer: min(150 ms, the beat)) and dark
+     * together. The turn signals keep their pace, each side its own: a beat a side is not due for goes without it.
+     * Round and round until stopped; with a headlight-unit light anywhere in it, at most MAX_MS a press and a rest,
+     * as every run. A light the car refuses (NRC 12 / 31) is found by asking that beat's lights one at a time, then
+     * left out, and the sequence carries on.
+     *   play(beats, { beatMs, indEveryMs })   beats = [[fn, ...], ...]   s.beat: the beat playing, or null   'beat' event
+     */
+    play(beats, o) {
+        return this._play(beats, o || {}).catch((e) => {
+            this.running = null; this.beat = null;
+            this._say('Sequence stopped: ' + (e && e.message || e), 'warn');
+        });
+    }
+
+    async _play(beats, o) {
+        if (this.running) return;
+        const isInd = (k) => IND.indexOf(k) >= 0;
+        const usable = (b) => ORDER.filter((k) => (b || []).indexOf(k) >= 0 && !this.unsupported[k]);
+        const drawn = Array.isArray(beats) ? beats.map((b) => (Array.isArray(b) ? b : [])) : [];
+        const every = [].concat.apply([], drawn);
+        const limited = usable(every).some((k) => HEADLIGHT.indexOf(k) >= 0);
+        const why = !this.kind ? 'no light functions found on the body controller'
+            : !usable(every).length ? 'the sequence has no lights in it' : (limited && this.resting()) || this.allowed('sequence');
+        if (why) { this._say('Sequence not started: ' + why, 'warn'); return; }
+        const beatMs = clamp(+o.beatMs || 250, 150, 1000), litMs = Math.min(PLAY_FLASH_MS, beatMs);
+        const indEvery = IND_EVERY_MS.indexOf(+o.indEveryMs) >= 0 ? +o.indEveryMs : IND_EVERY_DEFAULT;
+        this.running = 'sequence'; this.runLimited = limited; this._stop = false; this.beat = null;
+        this._woken = new Promise((r) => { this._wake = r; });
+        this._say('Sequence starting...');
+        const t0 = this.now(), used = {};
+        let k = 0, beatsLit = 0, end = null;
+        try {
+            const s = await this._ask(0x10, [0x03]);
+            if (!s || s[0] !== 0x50) { end = ['Sequence: the body controller refused the diagnostic session', 'warn']; return; }
+            const stopWhy = () => {
+                if (this._stop) return ['Sequence stopped', 'dim'];
+                const no = this.allowed('sequence');
+                if (no) return ['Sequence stopped: ' + no, 'warn'];
+                if (limited && this.now() - t0 > MAX_MS) return ['Sequence done (' + MAX_MS / 1000 + ' s a press with headlight lights)', 'dim'];
+                return null;
+            };
+            while (!(end = stopWhy())) {
+                const i = k % drawn.length, at = this.now();
+                this.beat = i; this.emit('beat', i);
+                const want = usable(drawn[i]);
+                // the steady lights first, the turn signals last (their short pulse ends with the beat) when due
+                const lamps = want.filter((n) => !isInd(n)).concat(want.filter((n) => isInd(n) && this._indWait(indEvery, [n]) === 0));
+                if (lamps.length) {
+                    this._indMark(lamps.filter(isInd), at);
+                    const endAt = at + this.lead(lamps.length) + litMs;
+                    let v = await this._volley(lamps, endAt, Math.ceil(litMs / 10));
+                    lamps.forEach((n) => { used[n] = true; });
+                    if (!v.refused && v.busyNrc && endAt - this.now() > 30) v = await this._volley(lamps, endAt, MIN_TICKS);
+                    if (v.refused && /NRC (12|31)/.test(v.refused)) {
+                        // which of them this car does not have: asked one at a time, then left out
+                        const out = await this._unsupportedOf(lamps);
+                        if (!out.length) { end = ['Sequence stopped: refused (' + v.refused + ')', 'warn']; break; }
+                        this._say(out.map((n) => NAMES[n]).join(', ') + ' not on this car: left out of the sequence', 'warn');
+                        if (!usable(every).length) { end = ['Sequence stopped: none of its lights is on this car', 'warn']; break; }
+                    } else if (v.refused) { end = ['Sequence stopped: refused (' + v.refused + ')', 'warn']; break; }
+                    else if (!v.answered) { end = ['Sequence stopped: the body controller did not answer', 'warn']; break; }
+                    else if (++beatsLit === 1) this._say('Sequence on' + (limited ? '' : ' · no time limit'));
+                }
+                k++;
+                const left = beatMs - (this.now() - at);
+                if (left > 0) await this._pause(left);
+            }
+        } finally {
+            const names = Object.keys(used);
+            if (names.length) await this._volley(names, null, 0).catch(() => null);
+            await this._ask(0x10, [0x01]);
+            this.running = null; this.runLimited = false; this.beat = null;
+            this.emit('beat', null);
+            if (beatsLit > 0 && limited) this._rest(t0);
+            const msg = end || ['Sequence stopped', 'dim'];
+            this.log.info('sequencer: ' + msg[0] + ' after ' + beatsLit + ' beats (sequence)');
+            this._say(msg[0], msg[1]);
+        }
+    }
+
+    /** Which of lamps the body controller refuses (NRC 12 / 31): each asked alone for 30 ms, and marked unsupported. */
+    async _unsupportedOf(lamps) {
+        const out = [];
+        for (const name of lamps) {
+            const v = await this._volley([name], this.now() + 30, MIN_TICKS);
+            if (v.refused && /NRC (12|31)/.test(v.refused)) {
+                this.unsupported[name] = v.refused; out.push(name);
+                this.log.info('sequencer: ' + NAMES[name] + ' refused (' + v.refused + '): left out');
+            }
+        }
+        return out;
+    }
+
     /** Whether the high beam at time t may be this app's own flash, not the driver's lever. */
     ownHigh(t) { return !!(this.running && this.highWindow && t >= this.highWindow[0] && t <= this.highWindow[1]); }
 
@@ -486,5 +592,5 @@ class Sequencer extends EventEmitter {
     stop() { this._stop = true; if (this._wake) this._wake(); }
 }
 
-module.exports = { Sequencer, F, ORDER, NAMES, HEADLIGHT, IND, IND_EVERY_MS, IND_EVERY_DEFAULT, IND_PULSE_MS, FLASH_MS,
-    DARK_MS, MAX_ON_TICKS, MAX_MS, HOLD_MS, REST_MS };
+module.exports = { Sequencer, F, ORDER, NAMES, HEADLIGHT, IND, IND_EVERY_MS, IND_EVERY_DEFAULT, IND_PULSE_MS, PLAY_FLASH_MS,
+    FLASH_MS, DARK_MS, MAX_ON_TICKS, MAX_MS, HOLD_MS, REST_MS };

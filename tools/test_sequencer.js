@@ -15,6 +15,8 @@
  *   node tools/test_sequencer.js
  */
 const path = require('path');
+const fs = require('fs');
+const os = require('os');
 const EventEmitter = require('events');
 
 const ROOT = path.join(__dirname, '..');
@@ -22,6 +24,7 @@ const { Diag } = require(path.join(ROOT, 'kit', 'runtime', 'diag.js'));
 const { Sequencer, F, ORDER, MAX_ON_TICKS, MAX_MS, IND_PULSE_MS } = require(path.join(ROOT, 'apps', 'exterior_lights', 'sequencer.js'));
 const Gate = require(path.join(ROOT, 'apps', 'exterior_lights', 'gate.js'));
 const { LeverControl } = require(path.join(ROOT, 'apps', 'exterior_lights', 'levercontrol.js'));
+const Presets = require(path.join(ROOT, 'apps', 'exterior_lights', 'presets.js'));
 
 let fails = 0, checks = 0;
 const ok = (c, msg) => { checks++; if (!c) { fails++; console.log('FAIL ' + msg); } else if (process.env.VERBOSE) console.log('ok   ' + msg); };
@@ -253,7 +256,8 @@ function beatsOf(car, names) {
             const tag = 'turn signals, ' + pattern + ' ' + rate + ', every ' + want + ' ms' + (every ? '' : ' (default)');
             ok(L.length >= 3 && least(gaps(L)) >= want - 5 && least(gaps(R)) >= want - 5,
                 tag + ': never commanded closer together than that (closest ' + least(gaps(L)) + ' ms, ' + L.length + ' flashes)');
-            if (pattern === 'turn') ok(least(L.map((t) => R.filter((r) => r > t).concat([Infinity])[0] - t)) >= want - 5, tag + ': right waits for the left one\'s pace');
+            // each side has its own pace: right may follow left at once (the order drawn), each side still paced
+            if (pattern === 'turn') ok(least(L.map((t) => R.filter((r) => r > t).concat([Infinity])[0] - t)) < want, tag + ': each side its own pace (right follows left as drawn)');
             if (pattern === 'together') {
                 ok(B.length > L.length * 1.5, tag + ': the other lights keep their own faster beat (brake ' + B.length + ', turn signals ' + L.length + ')');
                 ok(L.length === R.length && L.every((t, i) => Math.abs(t - R[i]) <= 5), tag + ': left and right always in the same volley');
@@ -399,7 +403,7 @@ function beatsOf(car, names) {
             await clock.run(s.find());
             const acts = [], st = { beam: false, done: false };
             const lc = new LeverControl({ seq: s, enabled: () => o.enabled !== false, blocked: () => o.blocked || null,
-                options: () => ({ lights: o.lights || NON_HEAD, pattern: o.pattern || 'hold' }) });
+                options: () => ({ lights: o.lights || NON_HEAD, pattern: o.pattern || 'hold' }), start: o.start ? () => o.start(s) : null });
             const poll = (async () => {
                 while (!st.done) { const a = lc.signal(st.beam ? ON : OFF, clock.now()); if (a) acts.push(a); await clock.sleep(100); }
             })();
@@ -475,6 +479,115 @@ function beatsOf(car, names) {
         {
             const { acts } = await leverScene({ blocked: 'offroad mode switched on (settings): no' }, async ({ pulls }) => { await pulls(); });
             ok(!acts.length, 'lever: no start while the offroad checks say no');
+        }
+        // the lever set to start the Sequencer: three pulls play the chosen sequence, three more stop it
+        {
+            const rear = Presets.clean(null, Presets.DEFAULTS[3]);
+            const { s, acts, out } = await leverScene({ start: (q) => q.play(rear.beats, { beatMs: rear.beatMs }) }, async ({ s, clock, pulls, until }) => {
+                await pulls();
+                const first = s.running;
+                await clock.sleep(40000);
+                const later = s.running;
+                await pulls();
+                await until(() => !s.running, 5000);
+                return { first, later };
+            });
+            ok(out.first === 'sequence' && out.later === 'sequence' && acts.join() === 'start,stop' && !s.running,
+                'lever set to the Sequencer: three pulls play the sequence (still playing 40 s later), three more stop it');
+        }
+    }
+
+    // ---- the Sequencer: drawn sequences (presets.js), each beat's lights in one volley ----
+    {
+        const D = Presets.DEFAULTS, KNOWN = Presets.LIGHTS.map((l) => l[0]);
+        ok(D.length === 6 && D.every((p) => p.beats.length === 16), 'presets: six sequences of 16 beats');
+        ok(Presets.EFFECTS.length === 9 && Presets.EFFECTS.every((e) => {
+            const p = Presets.clean(null, D[0]);
+            return Presets.fill(p, e[0]) && p.name === e[1] && p.beats.length === 16 && p.beats.every((b) => b.every((f) => KNOWN.indexOf(f) >= 0));
+        }), 'presets: all nine effects fill a slot with 16 beats of known lights');
+        const tmp = path.join(os.tmpdir(), 'exl-presets-' + process.pid + '.json');
+        const list = Presets.load(tmp);
+        Presets.toggle(list[2], 1, 'reverse'); Presets.fill(list[3], 'pingpong'); list[4].beatMs = 500;
+        Presets.save(tmp, list);
+        const back = Presets.load(tmp);
+        try { fs.unlinkSync(tmp); } catch (e) { /* gone */ }
+        ok(back[2].beats[1].indexOf('reverse') >= 0 && back[3].name === 'Knight Rider' && back[4].beatMs === 500 && back[0].name === D[0].name,
+            'presets: a toggled cell, an effect and a beat length kept across a save and a load');
+
+        // sends of 2E D542 grouped by the moment they went out (one volley), lit ones only
+        const volleys = (car) => {
+            const by = {};
+            car.sent.filter((r) => r.sid === 0x2E && r.data[4] * 256 + r.data[5] > 0).forEach((r) => {
+                (by[r.t] = by[r.t] || []).push(NAME_OF[r.data[3]]);
+            });
+            return by;
+        };
+        // Welcome: 250 ms beats, the high beam in it: every beat's lights in one volley, 30 s a press, then a rest
+        {
+            const p = Presets.clean(null, D[0]);
+            const { s, car, clock } = await make('parallel', { allowed: () => null });
+            await clock.run(s.find());
+            car.sent.length = 0;
+            const seen = [];
+            s.on('beat', (b) => { if (b !== null) seen.push([clock.now(), b]); });
+            await clock.run(s.play(p.beats, { beatMs: p.beatMs }), 120000);
+            const V = volleys(car);
+            const later = seen.filter(([t]) => t > 2000);       // after the first round (the transport learned)
+            const exact = later.every(([t, b]) => {
+                const want = ORDER.filter((k) => p.beats[b].indexOf(k) >= 0);
+                const got = (V[t + 2] || []).slice().sort().join();
+                return !want.length ? !V[t + 2] : got === want.slice().sort().join();
+            });
+            ok(later.length > 50 && exact, 'sequence: every beat\'s lights sent together in one volley, exactly the ones drawn (' + later.length + ' beats)');
+            const gaps = later.slice(1).map(([t], i) => t - later[i][0]);
+            ok(gaps.every((g) => g === p.beatMs), 'sequence: a beat every ' + p.beatMs + ' ms (' + Math.min.apply(null, gaps) + '-' + Math.max.apply(null, gaps) + ')');
+            const lit = ORDER.reduce((a, n) => a.concat((car.lamps[n] || []).filter((iv) => iv.on > 2000).map((iv) => iv.off - iv.on)), []);
+            ok(lit.length && Math.max.apply(null, lit) <= 150 + 30, 'sequence: each flash at most 150 ms past the lead (longest ' + Math.max.apply(null, lit) + ' ms)');
+            ok(/Sequence done \(30 s/.test(s.note) && s.beat === null && !!s.resting(), 'sequence with the high beam: 30 s a press, then a rest (' + s.note + ')');
+        }
+        // Rear only: no headlight lights, so no time limit and no rest
+        {
+            const p = Presets.clean(null, D[3]);
+            const { s, car, clock } = await make('busy', { allowed: () => null });
+            let until = 0;
+            s.allowed = () => (clock.now() > until ? 'test over' : null);
+            await clock.run(s.find());
+            until = clock.now() + 75000;
+            await clock.run(s.play(p.beats, { beatMs: p.beatMs }), 300000);
+            ok(/test over/.test(s.note) && clock.now() >= until && !s.resting() && car.lamps.reverse.length > 50,
+                'sequence without headlight lights: ran 75 s until stopped, no rest (' + car.lamps.reverse.length + ' reverse flashes)');
+        }
+        // a light the car does not have: found, left out, and the sequence carries on
+        {
+            const p = Presets.clean(null, D[2]);                       // Pulse: high, fog, brake / parking lights
+            const { s, car, clock } = await make('parallel', { untilMs: 8000, refuse: [F.fog] });
+            await clock.run(s.find());
+            let said = null;
+            s.on('change', () => { if (/not on this car/.test(s.note || '')) said = said || s.note; });
+            await clock.run(s.play(p.beats, { beatMs: p.beatMs }), 60000);
+            ok(s.unsupported.fog && /Front fog not on this car/.test(said || '') && car.lamps.brake.some((iv) => iv.on > 4000) && /test over/.test(s.note),
+                'sequence: a refused front fog found and left out, the rest plays on (' + said + ')');
+        }
+        // the turn signals: each side at its pace; "None" plays them as drawn
+        for (const every of [undefined, 0]) {
+            const p = Presets.clean(null, D[1]);                       // Left right: 300 ms beats, a side every 600 ms
+            const { s, car, clock } = await make('parallel', { untilMs: 10000 });
+            await clock.run(s.find());
+            await clock.run(s.play(p.beats, { beatMs: p.beatMs, indEveryMs: every }), 60000);
+            const L = car.sent.filter((r) => r.sid === 0x2E && r.data[3] === F.indL && r.data[4] * 256 + r.data[5] > 0).map((r) => r.t);
+            const gaps = L.slice(1).map((t, i) => t - L[i]);
+            const ticks = car.sent.filter((r) => r.sid === 0x2E && (r.data[3] === F.indL || r.data[3] === F.indR)).map((r) => r.data[4] * 256 + r.data[5]);
+            if (every === 0) ok(gaps.length > 5 && gaps.every((g) => g === 600), 'sequence, turn signals "None": as drawn, a side every 600 ms (' + Math.min.apply(null, gaps) + '-' + Math.max.apply(null, gaps) + ')');
+            else ok(gaps.length > 5 && Math.min.apply(null, gaps) >= 700, 'sequence, turn signals at 0.7 s: a side never closer than that (closest ' + Math.min.apply(null, gaps) + ' ms)');
+            ok(ticks.every((x) => x <= 15), 'sequence: every turn-signal command a pulse of at most 150 ms');
+        }
+        // nothing drawn: not started
+        {
+            const { s, car, clock } = await make('parallel', { allowed: () => null });
+            await clock.run(s.find());
+            car.sent.length = 0;
+            await clock.run(s.play(Array.from({ length: 16 }, () => []), { beatMs: 250 }));
+            ok(!car.sent.length && /no lights in it/.test(s.note), 'sequence with nothing drawn: not started, nothing sent');
         }
     }
 

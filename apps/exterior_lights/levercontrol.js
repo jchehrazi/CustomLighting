@@ -11,7 +11,7 @@
  * lands during its own flashes, and in Hold with the high beam the beam never goes dark to show a pull at all; use
  * Stop on the screen there. A run without the high beam is never affected: its pulls are all the driver's.
  *
- *   const lc = new LeverControl({ seq, enabled: () => bool, blocked: () => why | null, options: () => o, log });
+ *   const lc = new LeverControl({ seq, enabled: () => bool, blocked: () => why | null, options: () => o | start: () => run, log });
  *   lc.signal(statusLightStatus value, t ms) -> 'start' | 'stop' | null
  */
 const { Lever, beamOf } = require('./lever');
@@ -21,7 +21,8 @@ class LeverControl {
         this.seq = o.seq; this.log = o.log || { info() {} };
         this.enabled = o.enabled;      // () -> the Lever setting is on
         this.blocked = o.blocked;      // () -> why the sequence may not start now (the offroad checks), or null
-        this.options = o.options;      // () -> what Start runs (the page as set)
+        this.options = o.options;      // () -> what Start runs (the page as set), for seq.start
+        this.startRun = o.start || null;   // or () -> starts the run itself (the Sequencer's sequence, or the page)
         this.lever = new Lever();
     }
 
@@ -39,7 +40,7 @@ class LeverControl {
         }
         if (!this.seq.kind || this.blocked()) return null;
         this.log.info('sequencer: started with the flasher lever');
-        this.seq.start(this.options());
+        if (this.startRun) this.startRun(); else this.seq.start(this.options());
         return 'start';
     }
 }

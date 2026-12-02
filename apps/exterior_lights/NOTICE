@@ -8,7 +8,16 @@ Derived code and third-party components in this package
 sequencer.js and lever.js are derived from ambient_config (strobe.js and
 lever.js), and javascript/kit/ is the MGU App Kit runtime, both from
 https://github.com/cauliflowermossgrape/idrive7-apps (commit 454e47f), under
-the MIT License:
+the MIT License (below).
+
+presets.js and seqview.js (the Sequencer tab) come from ambient_config 2.8.7
+in the same repository (commit 3ec7749), MIT, where they came from Exterior
+Lights by Paget96 (PR #254). presets.js's effects are NamelsMissing's
+light_show (cauliflowermossgrape/idrive7-8-ssh-root, MIT). seqview.js is
+changed here: the Stealth tab is left out and the status line follows this
+app's rules.
+
+The MIT License of idrive7-apps:
 
     MIT License
 
